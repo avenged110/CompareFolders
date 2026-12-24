@@ -1,8 +1,8 @@
 // MARK: - WindowKit.swift
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
-/// The windows and panels an app presents: its settings window, the lifetime of its main
-/// window, open panels, and the About panel.
+/// The windows and panels an app presents: its main window and its settings window, sheets,
+/// alerts, open and save panels, and the About panel.
 ///
 /// STANDARDIZED WINDOWS AND PANELS — one file, in every project. Per-app constants are
 /// configuration values or defaulted parameters; an app hooks in from its own code and never
@@ -17,10 +17,17 @@
 ///   3. OpenPanel          — `OpenPanelPresenter`, an async NSOpenPanel-as-a-sheet helper.
 ///   4. AboutPanel         — `AboutPanel.show()`: the standard About panel, with the bundled
 ///                           `Credits.html` read natively instead of through WebKit.
+///   5. HostWindow         — `WindowReader` and `.onHostWindow`: the window a SwiftUI view is in.
+///   6. SidebarWindow      — `SidebarSplitView`, `SidebarList` and `.fixedSizeWindow()`: the window
+///                           of an app with a sidebar of pages.
+///   7. DockPresence       — an app that leaves the Dock with its window and lives on in the menu bar.
+///   8. SheetChrome        — `SheetChrome` and its parts: what every sheet looks like.
+///   9. Alerts             — `NSAlert.present()` and `AlertQueue`: alerts as sheets, one at a time.
+///  10. SavePanel          — `SavePanelPresenter`, the open panel's counterpart.
 ///
 /// Each section opens with its own documentation. To jump to one, search for "━ 3." (its number).
 ///
-/// Needs DebugLogKit (`Loggable`), for sections 1 and 2.
+/// Needs DebugLogKit (`Loggable`), for sections 1, 2 and 7.
 
 import AppKit
 import SwiftUI
@@ -1095,7 +1102,7 @@ enum OpenPanelPresenter {
     /// Presents an NSOpenPanel configured with the provided options.
     /// - Parameters:
     ///   - configuration: Configuration options for the panel.
-    ///   - window: The window to attach the sheet to. If nil, uses keyWindow or mainWindow.
+    ///   - window: The window to attach the sheet to. If nil, uses `SheetHost.window`.
     /// - Returns: '.urls([URL])' if the user confirmed, '.canceled' otherwise.
     static func present(
         configuration: OpenPanelConfiguration,
@@ -1129,7 +1136,7 @@ enum OpenPanelPresenter {
         panel.setContentSize(configuration.contentSize ?? defaults.contentSize)
         panel.isMovable = configuration.isMovable ?? defaults.isMovable
 
-        let targetWindow = window ?? NSApp.keyWindow ?? NSApp.mainWindow
+        let targetWindow = SheetHost.ready(window)
 
         /// `panel.delegate` is weak; this reference holds the delegate until the panel closes.
         let delegate = configuration.delegate
@@ -1145,6 +1152,7 @@ enum OpenPanelPresenter {
                 /// Fallback: a standalone modeless panel, for when no window is available
                 /// to attach a sheet to (should rarely happen). `begin` does not block the
                 /// rest of the app.
+                NSApp.activate()
                 panel.begin { response in
                     if response == .OK { continuation.resume(returning: .urls(panel.urls))
                     } else { continuation.resume(returning: .canceled) } }
@@ -1180,6 +1188,8 @@ enum AboutPanel {
 
     /// Opens the panel, as `orderFrontStandardAboutPanel(_:)` would.
     static func show() {
+        /// From the menu of an app that lives in the menu bar, it would open behind everything.
+        NSApp.activate()
         NSApp.orderFrontStandardAboutPanel(options: credits.map { [.credits: $0] } ?? [:])
     }
 
@@ -1381,5 +1391,844 @@ enum AboutPanel {
             }
         }
         return out + rest
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 5. HostWindow ━━━━━━━━━━
+///
+///   content.background(WindowReader(window: $window))        // the window a SwiftUI view is in
+///   content.onHostWindow { $0.isMovable = false }            // set it up, before it is first drawn
+///
+/// Both go in the background, so that the probe, which has no size, never takes a click.
+///
+/// The window comes from `viewWillMove(toWindow:)`, which hands it over as an ordinary reference;
+/// `NSView.window` is `unowned(unsafe)`. It also comes only when it changes, not at every update.
+
+/// A view without a size that reports the window it is put in.
+final class WindowProbeView: NSView {
+    /// The view is in the window, which hasn't been drawn with it yet.
+    var onAttach: ((NSWindow) -> Void)?
+    /// The view is about to be in another window, or in none.
+    var onChange: ((NSWindow?) -> Void)?
+    private(set) weak var hostWindow: NSWindow?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        let changed = hostWindow !== newWindow
+        hostWindow = newWindow
+        if changed { onChange?(newWindow) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let hostWindow { onAttach?(hostWindow) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Keeps a binding at the window that the view is in.
+struct WindowReader: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let probe = WindowProbeView()
+        probe.onChange = report
+        return probe
+    }
+
+    func updateNSView(_ probe: WindowProbeView, context: Context) { probe.onChange = report }
+
+    /// Next turn: AppKit moves the view in the middle of a SwiftUI update, when state can't change.
+    private func report(_ newWindow: NSWindow?) {
+        let binding = $window
+        Task { @MainActor [weak newWindow] in
+            if binding.wrappedValue !== newWindow { binding.wrappedValue = newWindow }
+        }
+    }
+}
+
+private struct WindowSetup: NSViewRepresentable {
+    let configure: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let probe = WindowProbeView()
+        probe.onAttach = configure
+        return probe
+    }
+
+    func updateNSView(_ probe: WindowProbeView, context: Context) { probe.onAttach = configure }
+}
+
+extension View {
+    /// Runs `configure` each time the view is put in a window.
+    func onHostWindow(_ configure: @escaping @MainActor (NSWindow) -> Void) -> some View {
+        background(WindowSetup(configure: configure))
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 6. SidebarWindow ━━━━━━━━━━
+///
+/// The window of an app with a sidebar of pages, of a size that never changes:
+///
+///   Window("MyApp", id: "main") {
+///       SidebarSplitView(isSidebarVisible: $model.sidebarVisible, layout: .init(pageWidth: 680, height: 700)) {
+///           SidebarList(selection: $model.page, items: Page.allCases) { Label($0.title, systemImage: $0.symbol) }
+///       } detail: {
+///           PageSwitcher().withoutAnimations().navigationTitle(model.page.title)
+///       }
+///       .fixedSizeWindow()
+///   }
+///   .windowResizability(.contentSize)
+///   .defaultSize(layout.windowSize)
+///
+///   SidebarToggleFocus.install()       // at launch, before there is a window
+///
+/// MenuKit has its menu commands. A page in a hosting view of its own (an `AppKitScrollView`, say)
+/// needs `withoutAnimations()` again: a transaction doesn't reach into it.
+
+/// The measures of a sidebar window. As its size is fixed, every page knows how much room it has.
+struct SidebarWindowLayout: Equatable, Sendable {
+    var sidebarWidth: CGFloat = 220
+    /// The split view's line between the sidebar and the page.
+    var dividerWidth: CGFloat = 1
+    var pageWidth: CGFloat
+    var height: CGFloat
+
+    /// Also with the sidebar hidden, so that showing it never resizes the window.
+    var windowSize: CGSize { CGSize(width: sidebarWidth + dividerWidth + pageWidth, height: height) }
+}
+
+/// The sidebar and the page beside it.
+struct SidebarSplitView<Sidebar: View, Detail: View>: View {
+    @Binding var isSidebarVisible: Bool
+    let layout: SidebarWindowLayout
+    let sidebar: Sidebar
+    let detail: Detail
+
+    init(isSidebarVisible: Binding<Bool>, layout: SidebarWindowLayout,
+         @ViewBuilder sidebar: () -> Sidebar, @ViewBuilder detail: () -> Detail) {
+        _isSidebarVisible = isSidebarVisible
+        self.layout = layout
+        self.sidebar = sidebar()
+        self.detail = detail()
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { isSidebarVisible ? .all : .detailOnly },
+            // The split view also writes it back unchanged as it lays itself out.
+            set: { if isSidebarVisible != ($0 != .detailOnly) { isSidebarVisible = $0 != .detailOnly } })) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: layout.sidebarWidth, ideal: layout.sidebarWidth, max: layout.sidebarWidth)
+        } detail: {
+            // The size goes on the page, never around the split view: a fixed frame there makes it
+            // lay out both columns against that frame while AppKit animates the sidebar in.
+            detail.frame(minWidth: layout.pageWidth, minHeight: layout.height)
+        }
+        .navigationSplitViewStyle(.prominentDetail)
+    }
+}
+
+/// The sidebar's list. It has a selection of its own, so that a click shows at once and the app's
+/// follows; a change from a menu or a button comes back into it.
+struct SidebarList<Item: Hashable, Row: View>: View {
+    @Binding var selection: Item
+    let items: [Item]
+    let row: (Item) -> Row
+    @State private var shown: Item
+
+    init(selection: Binding<Item>, items: [Item], @ViewBuilder row: @escaping (Item) -> Row) {
+        _selection = selection
+        self.items = items
+        self.row = row
+        _shown = State(initialValue: selection.wrappedValue)
+    }
+
+    var body: some View {
+        List(selection: $shown) {
+            ForEach(items, id: \.self) { row($0).tag($0) }
+        }
+        .listStyle(.sidebar)
+        .withoutAnimations()
+        .onAppear { shown = selection }
+        .onChange(of: selection) { _, new in if shown != new { shown = new } }
+        .onChange(of: shown) { _, new in if selection != new { selection = new } }
+    }
+}
+
+extension View {
+    /// No animations of any kind inside, whatever starts one outside. For what is in the columns
+    /// of a split view: AppKit animates those itself as the sidebar shows or hides, and SwiftUI,
+    /// told to animate the same change, would run against it.
+    func withoutAnimations() -> some View {
+        transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+    }
+
+    /// Fixes the window's size to its content's, without a zoom button, full screen or tabs.
+    func fixedSizeWindow() -> some View { background(FixedSizeWindow()) }
+}
+
+/// What `.windowResizability(.contentSize)` leaves open: it fixes the size, but the zoom button
+/// stays live, and a toolbar moves the window down at every launch.
+///
+///   • Without `.resizable`, AppKit turns the zoom button off by itself. SwiftUI puts it back
+///     whenever the content's sizes change (the sidebar shows or hides), so it is watched.
+///   • The window arrives where it was saved, but without its toolbar. SwiftUI then grows it for the
+///     toolbar downward from the bottom edge it had before, a toolbar's height lower each launch. So
+///     its corner is kept, and put back once there is a toolbar, before the window is first drawn.
+private struct FixedSizeWindow: NSViewRepresentable {
+    @MainActor
+    final class Coordinator {
+        var styleMask: NSKeyValueObservation?
+        var resize: (any NSObjectProtocol)?
+        var restoredTopLeft: NSPoint?
+
+        isolated deinit { if let resize { NotificationCenter.default.removeObserver(resize) } }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let probe = WindowProbeView()
+        let coordinator = context.coordinator
+        probe.onAttach = { [weak coordinator] in if let coordinator { Self.configure($0, coordinator) } }
+        return probe
+    }
+
+    /// Again at each update, as AppKit can resize the window after this first ran. Every step can be
+    /// repeated.
+    func updateNSView(_ probe: WindowProbeView, context: Context) {
+        if let window = probe.hostWindow { Self.configure(window, context.coordinator) }
+    }
+
+    private static func configure(_ window: NSWindow, _ coordinator: Coordinator) {
+        if coordinator.styleMask == nil {
+            // Before anything else: SwiftUI places the window anew as soon as the mask changes.
+            if window.toolbar == nil { coordinator.restoredTopLeft = topLeft(of: window) }
+            coordinator.styleMask = window.observe(\.styleMask) { window, _ in
+                MainActor.assumeIsolated {
+                    if window.styleMask.contains(.resizable) { window.styleMask.remove(.resizable) }
+                }
+            }
+        }
+        if window.styleMask.contains(.resizable) { window.styleMask.remove(.resizable) }
+        window.collectionBehavior.remove(.fullScreenPrimary)
+        window.collectionBehavior.insert(.fullScreenNone)
+        window.tabbingMode = .disallowed
+        window.contentView.map(steadyToolbar)
+
+        guard window.toolbar != nil else {
+            // The first resize that finds a toolbar is SwiftUI making room for it.
+            if coordinator.resize == nil {
+                coordinator.resize = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResizeNotification, object: window, queue: nil) { [weak window, weak coordinator] _ in
+                    MainActor.assumeIsolated {
+                        if let window, let coordinator, window.toolbar != nil { configure(window, coordinator) }
+                    }
+                }
+            }
+            return
+        }
+        if let observer = coordinator.resize {
+            NotificationCenter.default.removeObserver(observer)
+            coordinator.resize = nil
+        }
+        if let restored = coordinator.restoredTopLeft, restored != topLeft(of: window) { window.setFrameTopLeftPoint(restored) }
+        coordinator.restoredTopLeft = nil
+        // The size is SwiftUI's. One worked out here would be a little off, and set back.
+        let size = window.contentRect(forFrameRect: window.frame).size
+        if window.contentMinSize != size { window.contentMinSize = size }
+        if window.contentMaxSize != size { window.contentMaxSize = size }
+    }
+
+    private static func topLeft(of window: NSWindow) -> NSPoint { NSPoint(x: window.frame.minX, y: window.frame.maxY) }
+
+    /// Keeps the toolbar over the page one color, with its line. Left automatic, AppKit ties it to
+    /// the first scroll view it finds below, and draws it in the page's color until that scrolls.
+    private static func steadyToolbar(in view: NSView) {
+        if let controller = (view as? NSSplitView)?.delegate as? NSSplitViewController {
+            for item in controller.splitViewItems {
+                let style: NSTitlebarSeparatorStyle = item.behavior == .sidebar ? .none : .line
+                if item.titlebarSeparatorStyle != style { item.titlebarSeparatorStyle = style }
+            }
+        } else {
+            view.subviews.forEach(steadyToolbar)
+        }
+    }
+}
+
+/// Keeps the toolbar's sidebar button out of the keyboard focus. Hiding the sidebar takes the focus
+/// from its list; AppKit gives it to the next control, this button, which then shows a focus ring
+/// after every click for anyone with keyboard navigation on.
+///
+/// The button is SwiftUI's, found by SwiftUI's name for its toolbar item. Should that change, the
+/// button has its focus ring again.
+@MainActor
+final class SidebarToggleFocus: NSObject {
+    private static let identifier = NSToolbarItem.Identifier("com.apple.SwiftUI.navigationSplitView.toggleSidebar")
+    private static var shared: SidebarToggleFocus?
+
+    static func install() {
+        guard shared == nil else { return }
+        let observer = SidebarToggleFocus()
+        shared = observer
+        NotificationCenter.default.addObserver(observer, selector: #selector(toolbarWillAddItem(_:)),
+                                               name: NSToolbar.willAddItemNotification, object: nil)
+    }
+
+    @objc private func toolbarWillAddItem(_ notification: Notification) {
+        guard let item = notification.userInfo?["item"] as? NSToolbarItem, item.itemIdentifier == Self.identifier else { return }
+        // Its button is there by the next turn.
+        Task { item.view.map(Self.refuseFocus) }
+    }
+
+    private static func refuseFocus(_ view: NSView) {
+        (view as? NSControl)?.refusesFirstResponder = true
+        view.subviews.forEach(refuseFocus)
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 7. DockPresence ━━━━━━━━━━
+///
+/// For an app that lives on in the menu bar when its window closes: out of the Dock and without app
+/// menus while there is no window, a regular app again from the moment the window is asked for.
+///
+///   static let dock = DockPresence(windowID: "main", leavesDock: { Preferences.closeToMenuBar })
+///
+///   dock.install()                                  // at launch
+///   dock.showWindow()                               // from a menu, a notification, the Dock…
+///   dock.openWindowAction = { openWindow(id: $0) }  // handed over by any view that has it
+
+@MainActor
+final class DockPresence: Loggable {
+    nonisolated static let logTag = "[Dock]"
+
+    let windowID: String
+    /// Whether the app leaves the Dock with its window.
+    private let leavesDock: () -> Bool
+    private let onClose: () -> Void
+    /// SwiftUI's `openWindow`. Until some view has handed it over, the window is opened the way a
+    /// launch opens it.
+    var openWindowAction: ((String) -> Void)?
+
+    private var observers: [any NSObjectProtocol] = []
+    /// What to do once the app is in the Dock, while it is on its way there.
+    private var entering: [() -> Void] = []
+    private var activations = 0
+
+    /// `windowID` is the id of the scene, which SwiftUI puts in the window's identifier.
+    init(windowID: String, leavesDock: @escaping () -> Bool = { true }, onClose: @escaping () -> Void = {}) {
+        self.windowID = windowID
+        self.leavesDock = leavesDock
+        self.onClose = onClose
+    }
+
+    // MARK: State
+
+    /// The app's window, also while it is closed.
+    var window: NSWindow? { NSApp.windows.first(where: isWindow) }
+
+    /// The window, while something can be shown on it. In the Dock (minimized) counts.
+    var openWindow: NSWindow? { window.flatMap { $0.isVisible || $0.isMiniaturized ? $0 : nil } }
+
+    /// Whether any of the window can be seen.
+    var isWindowShowing: Bool { window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false }
+
+    /// Whether the app is a regular one, as it is from the window being asked for until it closes.
+    var isInDock: Bool { NSApp.activationPolicy() == .regular }
+
+    func isWindow(_ window: NSWindow) -> Bool { window.identifier?.rawValue.contains(windowID) == true }
+
+    // MARK: Following the window
+
+    func install() {
+        guard observers.isEmpty else { return }
+        observe(NSWindow.willCloseNotification) { presence, window in
+            guard let window, presence.isWindow(window) else { return }
+            if presence.leavesDock() { presence.setPolicy(.accessory) }
+            presence.onClose()
+        }
+        observe(NSApplication.didBecomeActiveNotification) { presence, _ in presence.activations += 1 }
+        // For any way of showing the window that doesn't go through here.
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didChangeOcclusionStateNotification] {
+            observe(name) { presence, window in
+                guard let window, presence.isWindow(window), window.isVisible else { return }
+                presence.setPolicy(.regular)
+            }
+        }
+    }
+
+    /// AppKit posts all of these on the main thread.
+    private func observe(_ name: Notification.Name, _ handle: @escaping @MainActor (DockPresence, NSWindow?) -> Void) {
+        observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated { if let self { handle(self, window) } }
+        })
+    }
+
+    /// Matches the Dock to the window: at launch, and when what `leavesDock` answers has changed.
+    func update() { setPolicy(leavesDock() && openWindow == nil ? .accessory : .regular) }
+
+    /// For a launch to the menu bar.
+    func leave() { setPolicy(.accessory) }
+
+    /// For a launch that shows the window, which may not be on screen yet.
+    func enter() { setPolicy(.regular) }
+
+    private func setPolicy(_ policy: NSApplication.ActivationPolicy) {
+        guard NSApp.activationPolicy() != policy else { return }
+        let changed = NSApp.setActivationPolicy(policy)
+        log("\(policy == .regular ? "Entering" : "Leaving") the Dock\(changed ? "" : " was refused")", level: changed ? .info : .warning)
+    }
+
+    // MARK: Showing the window
+
+    /// Brings the app and its window to the front, opening the window if need be. `then` runs once
+    /// it has been asked for.
+    func showWindow(then: @escaping () -> Void = {}) {
+        bringForward { [self] in
+            if let window {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            } else if let openWindowAction {
+                openWindowAction(windowID)
+            } else {
+                _ = NSApp.delegate?.applicationOpenUntitledFile?(NSApp)
+            }
+            then()
+        }
+    }
+
+    /// Enters the Dock, activates the app, and then calls `show`.
+    ///
+    /// macOS makes an accessory app a regular one in its own time. One activated before that is done
+    /// has its Dock icon but can be left with a blank menu bar until the person has switched apps,
+    /// sometimes more than once. So the rest waits a moment too short to notice. An app that is
+    /// already regular doesn't wait.
+    private func bringForward(showing show: @escaping () -> Void) {
+        if !entering.isEmpty {
+            // Asked again during the wait.
+            entering.append(show)
+            return
+        }
+        guard NSApp.activationPolicy() != .regular else {
+            NSApp.activate()
+            return show()
+        }
+        let earlier = activations
+        entering = [show]
+        setPolicy(.regular)
+        Task {
+            try? await Task.sleep(for: .milliseconds(100))
+            let waiting = entering
+            entering = []
+            NSApp.activate()
+            waiting.forEach { $0() }
+            let wasActive = NSApp.isActive
+            try? await Task.sleep(for: .milliseconds(300))
+            // macOS can turn down a request that no longer looks like the click's own. If the app
+            // was active in the meantime, or the window is gone, that was the person's doing.
+            guard !NSApp.isActive, !wasActive, activations == earlier, openWindow != nil else { return }
+            log("Activation was turned down; asking again")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 8. SheetChrome ━━━━━━━━━━
+///
+/// What every sheet looks like: its name in a strip across the top, the content on the window's
+/// background, and its buttons along the bottom.
+///
+///   SheetChrome("Add a Device", width: 500, height: 500) {
+///       form.padding(20)
+///   } buttons: {
+///       Spacer()
+///       SheetButton("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+///       SheetButton("Add") { add() }.keyboardShortcut(.defaultAction)
+///   }
+///
+///   VStack(spacing: 0) {                     // or the parts, for a sheet laid out another way
+///       SheetTitleBar("Rename Tag")
+///       VStack { SmallSheetGlyph("tag"); field }.padding(20)
+///       Divider()
+///       HStack { … Text("Rename").sheetButtonLabel() … }.sheetBottomBar()
+///   }
+///   .smallSheetFrame()
+
+struct SheetChrome<Content: View, Buttons: View>: View {
+    let title: String
+    let width: CGFloat
+    let height: CGFloat?
+    let scrollsIfNeeded: Bool
+    let content: Content
+    let buttons: Buttons
+
+    /// Without a `height`, as tall as its content. `scrollsIfNeeded` puts content that is taller
+    /// than the sheet in a scroll view, and only then: for text whose length varies.
+    init(_ title: String, width: CGFloat, height: CGFloat? = nil, scrollsIfNeeded: Bool = false,
+         @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons) {
+        self.title = title
+        self.width = width
+        self.height = height
+        self.scrollsIfNeeded = scrollsIfNeeded
+        self.content = content()
+        self.buttons = buttons()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SheetTitleBar(title)
+            Group {
+                if scrollsIfNeeded {
+                    // The first that fits.
+                    ViewThatFits(in: .vertical) {
+                        content.frame(maxHeight: .infinity, alignment: .top)
+                        ScrollView { content }
+                    }
+                } else {
+                    content
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: height == nil ? nil : .infinity, alignment: .top)
+            Divider()
+            HStack(spacing: 12) { buttons }.sheetBottomBar()
+        }
+        .frame(width: width, height: height)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+struct SheetTitleBar: View {
+    let title: String
+
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 14, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(Divider(), alignment: .bottom)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A button for a sheet's bottom bar.
+struct SheetButton: View {
+    let title: String
+    var role: ButtonRole?
+    let action: () -> Void
+
+    init(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.role = role
+        self.action = action
+    }
+
+    var body: some View {
+        Button(role: role, action: action) { Text(title).sheetButtonLabel() }
+    }
+}
+
+/// A small sheet's large glyph, between its title and its first field.
+struct SmallSheetGlyph: View {
+    static let pointSize: CGFloat = 58
+    let systemName: String
+
+    init(_ systemName: String) { self.systemName = systemName }
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: Self.pointSize))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .accessibilityHidden(true)
+    }
+}
+
+extension View {
+    /// The margins of a sheet's bar of buttons.
+    func sheetBottomBar() -> some View {
+        padding(.vertical, 12).padding(.horizontal, 20)
+    }
+
+    /// The frame of a sheet that asks for one thing (a name): as tall as its content.
+    func smallSheetFrame(width: CGFloat = 340) -> some View {
+        background(Color(nsColor: .windowBackgroundColor))
+            .frame(width: width)
+            .fixedSize()
+    }
+}
+
+extension Text {
+    /// The label of a button in a sheet's bottom bar.
+    func sheetButtonLabel() -> some View {
+        font(.system(size: 12)).padding(4)
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 9. Alerts ━━━━━━━━━━
+///
+/// From AppKit, on whatever window there is:
+///
+///   NSAlert("Couldn't Save", "The disk is full.").present()
+///   let answer = await NSAlert("Delete It?", "This can't be undone.", buttons: ["Delete", "Cancel"]).response(on: window)
+///   if answer == .alertFirstButtonReturn { … }
+///
+/// From SwiftUI, one after another, on the window or sheet in front:
+///
+///   let alerts = AlertQueue()                                              // in the app's model
+///   window.background(AlertHost(queue: alerts, isInFront: !sheetIsOpen))   // once in each
+///   alerts.enqueue(.confirm("Delete It?", "…", action: "Delete", role: .destructive) { delete() })
+///
+/// An alert is a sheet wherever there is a window for one. A modal alert stops the whole app, its
+/// background work's updates included, so it is only for when there is no window at all.
+
+/// Which window a sheet or alert goes on when the caller doesn't say. An app sets these at launch if
+/// the front window isn't the answer.
+@MainActor
+enum SheetHost {
+    /// The app's own choice of window.
+    static var window: () -> NSWindow? = { NSApp.keyWindow ?? NSApp.mainWindow }
+    /// Whether the window is on its way (at launch, say), so that it is worth waiting for.
+    static var isExpectingWindow: () -> Bool = { false }
+    /// How long it is waited for before an alert is shown without it.
+    static var patience: Duration = .seconds(1)
+
+    /// Where a new sheet goes: `preferred`, or the app's choice, if something can be shown on it,
+    /// brought back if it is in the Dock. If that has a sheet of the app's own open, on that: AppKit
+    /// shows a window's second sheet only once the first has closed, and until then nobody would
+    /// know of it. Alerts and panels are left to finish first.
+    fileprivate static func ready(_ preferred: NSWindow?) -> NSWindow? {
+        for case let window? in [preferred, window()] where window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            return front(of: window, past: { !($0 is NSPanel) })
+        }
+        return nil
+    }
+
+    /// The sheet in front of everything on `window`, or the window.
+    fileprivate static func front(of window: NSWindow, past: (NSWindow) -> Bool = { _ in true }) -> NSWindow {
+        var front = window
+        while let sheet = front.attachedSheet, sheet.isVisible, past(sheet) { front = sheet }
+        return front
+    }
+}
+
+extension NSAlert {
+    /// The first button is the default one. One named "Cancel" also answers Escape.
+    convenience init(_ title: String, _ message: String = "", style: NSAlert.Style = .warning, buttons: [String] = ["OK"],
+                     destructive: Bool = false) {
+        self.init()
+        messageText = title
+        informativeText = message
+        alertStyle = style
+        for title in buttons { addButton(withTitle: title) }
+        if destructive { self.buttons.first?.hasDestructiveAction = true }
+    }
+
+    /// Shows the alert as a sheet on `window`, else on the app's window, and hands over the answer.
+    /// It goes on top of a sheet that is open there, and after an alert that is. `activates` brings
+    /// the app forward, for an alert that can come while the person is in another.
+    func present(on window: NSWindow? = nil, activates: Bool = false,
+                 then handle: (@MainActor (NSApplication.ModalResponse) -> Void)? = nil) {
+        present(on: window, activates: activates, waited: .zero, then: handle)
+    }
+
+    private func present(on window: NSWindow?, activates: Bool, waited: Duration,
+                         then handle: (@MainActor (NSApplication.ModalResponse) -> Void)?) {
+        if activates || NSApp.isHidden { NSApp.activate() }
+        if let host = SheetHost.ready(window) {
+            if activates { (window ?? SheetHost.window() ?? host).makeKeyAndOrderFront(nil) }
+            beginSheetModal(for: host) { response in handle?(response) }
+        } else if SheetHost.isExpectingWindow(), waited < SheetHost.patience {
+            Task {
+                try? await Task.sleep(for: .milliseconds(100))
+                present(on: window, activates: activates, waited: waited + .milliseconds(100), then: handle)
+            }
+        } else {
+            // An app without a window is not in front, and its alert would open behind.
+            NSApp.activate()
+            handle?(runModal())
+        }
+    }
+
+    /// `present`, for a caller that can wait without holding anything up.
+    func response(on window: NSWindow? = nil, activates: Bool = false) async -> NSApplication.ModalResponse {
+        await withCheckedContinuation { continuation in
+            present(on: window, activates: activates) { continuation.resume(returning: $0) }
+        }
+    }
+
+    /// For a question that has to be answered before its caller returns (whether the app may quit).
+    /// Still a sheet, on top of any that is open, but nothing else in the app works until it is
+    /// answered.
+    func presentAndWait(on window: NSWindow? = nil) -> NSApplication.ModalResponse {
+        NSApp.activate()
+        guard let host = SheetHost.ready(window) else { return runModal() }
+        host.makeKeyAndOrderFront(nil)
+        beginSheetModal(for: SheetHost.front(of: host)) { NSApp.stopModal(withCode: $0) }
+        return NSApp.runModal(for: self.window)
+    }
+}
+
+// MARK: SwiftUI alerts
+
+/// An alert with everything its buttons act on. That travels with the alert, so a request that
+/// comes while another is open can neither redirect that one nor get lost.
+struct AlertRequest: Identifiable {
+    struct Action {
+        var title: String
+        var role: ButtonRole?
+        var perform: @MainActor () -> Void
+    }
+
+    let id = UUID()
+    var title: String
+    var message: String
+    /// Nil for a notice with one button.
+    var primary: Action?
+    /// "OK" for a notice, "Cancel" for a question.
+    var dismissTitle: String
+    /// Undoes what led to the question, or goes on after a notice.
+    var onDismiss: (@MainActor () -> Void)?
+
+    static func notice(_ title: String, _ message: String, button: String = "OK",
+                       then: (@MainActor () -> Void)? = nil) -> AlertRequest {
+        AlertRequest(title: title, message: message, primary: nil, dismissTitle: button, onDismiss: then)
+    }
+
+    static func confirm(_ title: String, _ message: String, action: String, role: ButtonRole? = nil,
+                        dismiss: String = "Cancel", cancel: (@MainActor () -> Void)? = nil,
+                        perform: @escaping @MainActor () -> Void) -> AlertRequest {
+        AlertRequest(title: title, message: message, primary: Action(title: action, role: role, perform: perform),
+                     dismissTitle: dismiss, onDismiss: cancel)
+    }
+}
+
+/// The alert on screen and those waiting behind it.
+@MainActor
+@Observable
+final class AlertQueue {
+    private(set) var presented: AlertRequest?
+    private var waiting: [AlertRequest] = []
+
+    init() {}
+
+    func enqueue(_ alert: AlertRequest) {
+        if presented == nil, waiting.isEmpty { presented = alert } else { waiting.append(alert) }
+    }
+
+    func dismissPresented() {
+        guard presented != nil else { return }
+        presented = nil
+        // The next one a turn later, once this one's dismissal is through.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, presented == nil, !waiting.isEmpty else { return }
+            presented = waiting.removeFirst()
+        }
+    }
+}
+
+/// Shows the queue's alerts on the window or sheet it is in the background of. With one in each,
+/// `isInFront` is true for the one in front only.
+struct AlertHost: View {
+    let queue: AlertQueue
+    var isInFront = true
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .alert(Text(queue.presented?.title ?? ""),
+                   isPresented: Binding(get: { isInFront && queue.presented != nil }, set: { if !$0 { queue.dismissPresented() } }),
+                   presenting: queue.presented) { alert in
+                if let primary = alert.primary {
+                    Button(alert.dismissTitle, role: .cancel) { alert.onDismiss?() }
+                    Button(primary.title, role: primary.role) { primary.perform() }.keyboardShortcut(.defaultAction)
+                } else {
+                    Button(alert.dismissTitle) { alert.onDismiss?() }.keyboardShortcut(.defaultAction)
+                }
+            } message: { Text($0.message) }
+    }
+}
+
+// MARK: - ━━━━━━━━━━ 10. SavePanel ━━━━━━━━━━
+///
+///   guard let url = await SavePanelPresenter.present(.init(name: "Backup.zip", types: [.zip])) else { return }
+///   guard let url = await panel.chooseURL(on: window) else { return }     // a panel set up by hand
+///
+/// As a sheet, like the open panel, on `window` or the app's own (`SheetHost.window`).
+
+@MainActor
+struct SavePanelConfiguration {
+    /// The file name to start from.
+    var name: String
+    var types: [UTType] = []
+    var title: String?
+    var message: String?
+    var prompt: String?
+    /// Nil: wherever the last panel was.
+    var directoryURL: URL?
+    var canCreateDirectories = true
+    /// Nil keeps what the person last chose.
+    var showsExtension: Bool?
+    /// Views of the app's own in the panel.
+    var accessoryView: NSView?
+
+    init(name: String, types: [UTType] = [], title: String? = nil, message: String? = nil, prompt: String? = nil,
+         directoryURL: URL? = nil, canCreateDirectories: Bool = true, showsExtension: Bool? = nil, accessoryView: NSView? = nil) {
+        self.name = name
+        self.types = types
+        self.title = title
+        self.message = message
+        self.prompt = prompt
+        self.directoryURL = directoryURL
+        self.canCreateDirectories = canCreateDirectories
+        self.showsExtension = showsExtension
+        self.accessoryView = accessoryView
+    }
+}
+
+@MainActor
+enum SavePanelPresenter {
+    /// Where to save, or nil if the person canceled.
+    static func present(_ configuration: SavePanelConfiguration, on window: NSWindow? = nil) async -> URL? {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = configuration.name
+        if !configuration.types.isEmpty { panel.allowedContentTypes = configuration.types }
+        if let title = configuration.title { panel.title = title }
+        if let message = configuration.message { panel.message = message }
+        if let prompt = configuration.prompt { panel.prompt = prompt }
+        if let directory = configuration.directoryURL { panel.directoryURL = directory }
+        panel.canCreateDirectories = configuration.canCreateDirectories
+        if let shows = configuration.showsExtension { panel.isExtensionHidden = !shows }
+        panel.accessoryView = configuration.accessoryView
+        return await panel.chooseURL(on: window)
+    }
+}
+
+extension NSSavePanel {
+    /// Shows the panel, a save or an open one, and returns the (first) URL chosen.
+    func chooseURL(on window: NSWindow? = nil) async -> URL? {
+        let response = await withCheckedContinuation { continuation in
+            if let host = SheetHost.ready(window) {
+                beginSheetModal(for: host) { continuation.resume(returning: $0) }
+            } else {
+                NSApp.activate()
+                begin { continuation.resume(returning: $0) }
+            }
+        }
+        return response == .OK ? url : nil
     }
 }

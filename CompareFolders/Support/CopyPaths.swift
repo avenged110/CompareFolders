@@ -33,7 +33,6 @@ enum CopyPaths {
     static func copy(_ rows: [ComparisonRow]) {
         let text = text(for: rows)
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        NSPasteboard.general.copy(text)
     }
 }

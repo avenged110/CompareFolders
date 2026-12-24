@@ -13,11 +13,13 @@
 ///                    groups, an AppKit-validated Edit menu, and menu-refresh hooks.
 ///   2. MenuControl — `MenuController`: an NSStatusItem and its menu, described as values and
 ///                    rebuilt on every open, plus `SymbolCache`, a cached SF Symbol loader.
+///   3. PageCommands — the View menu of an app with a sidebar of pages, and `OpenWindowButton`.
+///   4. ActionMenuItem — an `NSMenuItem` that runs a closure, for a menu built in AppKit.
 ///
-/// The two are independent; an app may use either or both. Each section opens with its own
+/// They are independent; an app may use any of them. Each section opens with its own
 /// documentation. To jump to one, search for "━ 2." (its number).
 ///
-/// Needs DebugLogKit (`Loggable`), for section 2.
+/// Needs DebugLogKit (`Loggable`) and WindowKit (`AboutPanel`), for section 2.
 
 import AppKit
 import Combine
@@ -720,7 +722,7 @@ private final class MenuKitUndoActions: NSObject {
 ///                   self.settings.open()
 ///               },
 ///               .separator,
-///               .about(title: "About MyApp…") { NSApp.orderFrontStandardAboutPanel(nil) },
+///               .about(title: "About MyApp…"),
 ///               .separator,
 ///               .quit(title: "Quit MyApp"),
 ///           ]
@@ -1184,10 +1186,11 @@ public extension MenuElement {
         .custom(MenuCustomSpec(id: id, isEnabled: isEnabled, make: make, update: update))
     }
 
-    /// The About row every applet ends with, above Quit.
+    /// The About row every applet ends with, above Quit. It opens WindowKit's About panel unless
+    /// given something else to do.
     static func about(title: String, key: String = "?",
-                      handler: @escaping () -> Void) -> MenuElement {
-        .action(id: "about", title: title, key: key, handler: handler)
+                      handler: (() -> Void)? = nil) -> MenuElement {
+        .action(id: "about", title: title, key: key, handler: handler ?? { AboutPanel.show() })
     }
 
     /// The Quit row. Targets `NSApp` directly rather than the controller, so ⌘Q works
@@ -1231,19 +1234,35 @@ public struct MenuControllerConfiguration {
     /// construction. The icon's own symbols are prewarmed automatically.
     public var prewarmSymbols: [SymbolSpec]
 
+    /// Whether the status item is shown. The controller asks when it is installed and whenever the
+    /// app's preferences change, and adds or removes the item to match. Nil always shows it.
+    public var isVisible: (() -> Bool)?
+
+    /// Runs when the item has been added (true) or removed (false).
+    public var onVisibilityChange: ((Bool) -> Void)?
+
+    /// A click with the right button, or with Control held, on the status item. True means that it
+    /// was dealt with; false opens the menu as usual.
+    public var onSecondaryClick: (() -> Bool)?
 
     public init(appName: String,
                 icon: @escaping () -> MenuBarIcon,
                 elements: @escaping () -> [MenuElement],
                 observing: (() -> Void)? = nil,
                 willOpen: (() -> Void)? = nil,
-                prewarmSymbols: [SymbolSpec] = []) {
+                prewarmSymbols: [SymbolSpec] = [],
+                isVisible: (() -> Bool)? = nil,
+                onVisibilityChange: ((Bool) -> Void)? = nil,
+                onSecondaryClick: (() -> Bool)? = nil) {
         self.appName = appName
         self.icon = icon
         self.elements = elements
         self.observing = observing
         self.willOpen = willOpen
         self.prewarmSymbols = prewarmSymbols
+        self.isVisible = isVisible
+        self.onVisibilityChange = onVisibilityChange
+        self.onSecondaryClick = onSecondaryClick
     }
 }
 
@@ -1286,6 +1305,11 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// Cleared by teardown, which stops the observation from re-arming.
     private var isObserving = false
 
+    private var isInstalled = false
+    private var isUpdatingVisibility = false
+    private var defaultsObserver: (any NSObjectProtocol)?
+    private var clickMonitor: Any?
+
     public init(_ configuration: MenuControllerConfiguration) {
         self.configuration = configuration
         super.init()
@@ -1293,9 +1317,42 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
 
     // MARK: Installation
 
-    /// Creates the status item and its menu. Call once, at launch.
+    /// Creates the status item and its menu, if it is to be shown, and from then on follows
+    /// `isVisible`. Call once, at launch.
     public func install() {
-        guard statusItem == nil else { return }
+        guard !isInstalled else { return }
+        isInstalled = true
+        if configuration.isVisible != nil {
+            /// Whatever changes the preference (a checkbox, a restored backup, `defaults write`).
+            defaultsObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateVisibility() }
+            }
+        }
+        updateVisibility()
+    }
+
+    /// Adds or removes the status item, as `isVisible` says. Runs by itself when a preference
+    /// changes; call it when anything else that `isVisible` reads does.
+    public func updateVisibility() {
+        /// AppKit writes preferences of its own as an item is added or removed, and the notification
+        /// of that comes back here before the item is in place.
+        guard isInstalled, !isUpdatingVisibility else { return }
+        isUpdatingVisibility = true
+        defer { isUpdatingVisibility = false }
+        let isWanted = configuration.isVisible?() ?? true
+        if isWanted, statusItem == nil {
+            addStatusItem()
+            configuration.onVisibilityChange?(true)
+        } else if !isWanted, statusItem != nil {
+            removeStatusItem()
+            configuration.onVisibilityChange?(false)
+        }
+    }
+
+    private func addStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
 
         SymbolCache.shared.prewarm(configuration.prewarmSymbols)
         let icon = configuration.icon()
@@ -1308,13 +1365,39 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
         menu.delegate = self
         self.menu = menu
 
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.menu = menu
-        statusItem = item
-
         applyIcon(icon)
         startObserving()
+        watchSecondaryClicks()
         log("\(configuration.appName) status item installed.")
+    }
+
+    /// Takes the item out of the menu bar. Custom views are kept for its return.
+    private func removeStatusItem() {
+        guard let item = statusItem else { return }
+        statusItem = nil
+        isObserving = false
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+        menu?.removeAllItems()
+        menu?.delegate = nil
+        menu = nil
+        handlers.removeAll()
+        submenuBuilders.removeAll()
+        NSStatusBar.system.removeStatusItem(item)
+        log("\(configuration.appName) status item removed.")
+    }
+
+    /// An item with a menu gets no action, so its clicks are watched for. A local monitor only hears
+    /// this app's events, and the only status bar windows it has are its item's: one on each display.
+    private func watchSecondaryClicks() {
+        guard let onSecondaryClick = configuration.onSecondaryClick else { return }
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { event in
+            let isSecondary = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+            guard isSecondary, let window = event.window,
+                  NSStringFromClass(type(of: window)).contains("StatusBarWindow") else { return event }
+            return onSecondaryClick() ? nil : event
+        }
     }
 
     /// Re-reads the icon closure and applies the result. Called automatically on menu open
@@ -1630,19 +1713,124 @@ public final class MenuController: NSObject, NSMenuDelegate, Loggable {
     /// Synchronous teardown for `applicationWillTerminate`. Removes the status item so the
     /// menu bar does not hold a stale slot while the process unwinds.
     public func prepareForTerminationSynchronously() {
-        isObserving = false
-
-        menu?.removeAllItems()
-        menu?.delegate = nil
-        menu = nil
-        handlers.removeAll()
-        submenuBuilders.removeAll()
+        isInstalled = false
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+        defaultsObserver = nil
+        removeStatusItem()
         customViews.removeAll()
-
-        if let statusItem {
-            NSStatusBar.system.removeStatusItem(statusItem)
-            self.statusItem = nil
-        }
         log("\(configuration.appName) menu controller torn down.")
     }
+}
+
+// MARK: - ━━━━━━━━━━ 3. PageCommands ━━━━━━━━━━
+///
+/// The View menu of an app with a sidebar of pages (WindowKit's `SidebarSplitView`): an item for each
+/// page, numbered, then Show or Hide Sidebar.
+///
+///   .commands {
+///       PageCommands(pages: Page.allCases, title: \.title, isSidebarVisible: $model.sidebarVisible) { page, openWindow in
+///           dock.openWindowAction = { openWindow(id: $0) }
+///           model.show(page)
+///       }
+///       CommandGroup(replacing: .appSettings) {
+///           OpenWindowButton("Settings…") { openWindow in … }.keyboardShortcut(",")
+///       }
+///       EmptyCommandGroup(.newItem)
+///   }
+
+/// Owns the `.sidebar` slot, and with it SwiftUI's own sidebar item, whose ⌃⌘S this one's ⌥⌘S
+/// takes over from.
+struct PageCommands<Page: Hashable>: Commands {
+    let pages: [Page]
+    let title: (Page) -> String
+    /// False for a page that is opened another way (Settings, with ⌘,). It keeps its number, so the
+    /// others' don't move.
+    var hasShortcut: (Page) -> Bool
+    @Binding var isSidebarVisible: Bool
+    let open: @MainActor (Page, OpenWindowAction) -> Void
+
+    init(pages: [Page], title: @escaping (Page) -> String, hasShortcut: @escaping (Page) -> Bool = { _ in true },
+         isSidebarVisible: Binding<Bool>, open: @escaping @MainActor (Page, OpenWindowAction) -> Void) {
+        self.pages = pages
+        self.title = title
+        self.hasShortcut = hasShortcut
+        _isSidebarVisible = isSidebarVisible
+        self.open = open
+    }
+
+    var body: some Commands {
+        CommandGroup(replacing: .sidebar) {
+            ForEach(Array(pages.enumerated()), id: \.element) { index, page in
+                OpenWindowButton(title(page)) { open(page, $0) }
+                    .keyboardShortcut(hasShortcut(page) ? Self.shortcut(index) : nil)
+            }
+            Divider()
+            SidebarButton(isVisible: $isSidebarVisible)
+                .keyboardShortcut("s", modifiers: [.command, .option])
+        }
+    }
+
+    /// ⌘1 to ⌘9 and ⌘0, then the same with Option in place of Command; none past the twentieth.
+    static func shortcut(_ index: Int) -> KeyboardShortcut? {
+        guard index < 20 else { return nil }
+        return KeyboardShortcut(KeyEquivalent(Character(String((index + 1) % 10))), modifiers: index < 10 ? .command : .option)
+    }
+
+    /// A view of its own, so that only its title follows the sidebar, not the whole menu bar.
+    private struct SidebarButton: View {
+        @Binding var isVisible: Bool
+
+        var body: some View {
+            Button(isVisible ? "Hide Sidebar" : "Show Sidebar") { withAnimation { isVisible.toggle() } }
+        }
+    }
+}
+
+/// A menu item that can open windows, whether or not the app has ever shown one: a view of the menu
+/// has SwiftUI's `openWindow` when no other view does.
+struct OpenWindowButton: View {
+    let title: String
+    let action: @MainActor (OpenWindowAction) -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    init(_ title: String, action: @escaping @MainActor (OpenWindowAction) -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View { Button(title) { action(openWindow) } }
+}
+
+// MARK: - ━━━━━━━━━━ 4. ActionMenuItem ━━━━━━━━━━
+///
+///   menu.addItem(ActionMenuItem("Show in Finder", key: "r") { reveal(file) })
+///
+/// A menu item that carries what it does, for a menu that acts on whatever was clicked, known only
+/// as it is built. The item is its own target, and its menu owns it, so the closure lives as long
+/// as the menu.
+
+@MainActor
+final class ActionMenuItem: NSMenuItem, NSMenuItemValidation {
+    private let handler: @MainActor () -> Void
+    private let isAvailable: Bool
+
+    init(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = .command, symbol: String? = nil,
+         isOn: Bool = false, isEnabled: Bool = true, handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+        isAvailable = isEnabled
+        super.init(title: title, action: #selector(invoke), keyEquivalent: key)
+        keyEquivalentModifierMask = key.isEmpty ? [] : modifiers
+        target = self
+        state = isOn ? .on : .off
+        self.isEnabled = isEnabled
+        if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    @objc private func invoke() { handler() }
+
+    /// A menu that enables its items by itself asks each one's target.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { isAvailable }
 }

@@ -13,7 +13,8 @@
 ///   1. SettingsRows     — `SettingsPage`, `SettingsRow`, `SettingsSection`, `SettingsTable`,
 ///                         `SettingsDescribedToggle`, `SettingsLoggingSection`,
 ///                         `LaunchAtLoginToggle` and the rest of a settings tab's content.
-///   2. AppKitScrollView — an NSScrollView-backed replacement for SwiftUI's ScrollView.
+///   2. AppKitScrollView — an NSScrollView-backed replacement for SwiftUI's ScrollView, and
+///                         `CoastingScrollStopper`, for any NSScrollView.
 ///   3. FieldEdge        — `FieldEdgeStyle`, `.fieldEdgeChrome(...)` and `FieldEdgeLayers`: the
 ///                         rounded plate, fading outline and soft shadow of a boxed surface.
 ///   4. PathBar          — `PathBarView`, `PathBarChrome` and the `.toolTip(_:)` modifier.
@@ -23,7 +24,7 @@
 ///                         list tables for SwiftUI forms, drawn in AppKit.
 ///   7. Steppers         — `ValueStepper`, a number with its unit beside its arrows, and the
 ///                         `StepperArrows` and `.stepperChrome()` for a field of several.
-///   8. TextFields       — `FilteredTextField` and its `InputFilter`: a field that silently refuses
+///   8. TextFields       — `FilteredTextField` and its `TextInputFilter`: a field that silently refuses
 ///                         what it can't hold.
 ///   9. Pickers          — `MenuPicker`, `PopUpButton` and `SegmentedControl`.
 ///  10. SearchField      — `FilterField`, a search field anywhere in a window.
@@ -2375,6 +2376,132 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
         if !style.automaticallyAdjustsContentInsets {
             scrollView.contentInsets = NSEdgeInsets()
         }
+    }
+}
+
+// MARK: - CoastingScrollStopper
+
+/// Stops a trackpad scroll that is still coasting, so that a jump, or new content, stays where it
+/// is put. For any NSScrollView.
+///
+///   stopper.install(on: scrollView)
+///   stopper.jump { _ in scrollView.contentView.setBoundsOrigin(target) }
+///
+/// With responsive scrolling, AppKit runs the coast after a flick on a thread of its own. Setting the
+/// clip view's origin meanwhile doesn't end it: it carries on from the new origin. The private
+/// `_stopGestureScrollTracking` is the only call found that does, after trying the public ones with
+/// real flicks. AppKit then writes its last origin and posts didEndLiveScroll, sometimes a few
+/// milliseconds later, so a jump waits for that: made at once, it lost to that last write.
+///
+/// Whatever goes wrong, the jump is made at once, as without this: no scroll under way, a mouse button
+/// held (dragging the scroller isn't ours to stop), the method missing or changed in a later macOS,
+/// or no didEndLiveScroll in time.
+@MainActor
+final class CoastingScrollStopper: NSObject, Loggable {
+    nonisolated static let logTag = "[CoastingScrollStopper]"
+
+    private static let stopSelector = NSSelectorFromString("_stopGestureScrollTracking")
+    /// Objective-C type encoding of `- (void)_stopGestureScrollTracking` on 64-bit macOS. Any other
+    /// encoding means the method changed shape, and it must not be called.
+    private static let stopEncoding = "v16@0:8"
+    /// How long to wait for didEndLiveScroll after stopping, before going ahead anyway.
+    private static let endTimeout: TimeInterval = 0.25
+
+    private weak var scrollView: NSScrollView?
+    /// Whether a live scroll (a gesture, its coast, or a scroller drag) is in progress.
+    private(set) var isLive = false
+    /// What waits for didEndLiveScroll. Only the newest is kept.
+    private var pending: (@MainActor () -> Void)?
+    /// Identifies the current `pending`, so a superseded timeout does nothing.
+    private var pendingGeneration = 0
+
+    func install(on scrollView: NSScrollView) {
+        self.scrollView = scrollView
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(liveScrollStarted(_:)),
+                           name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+        center.addObserver(self, selector: #selector(liveScrollEnded(_:)),
+                           name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+    }
+
+    /// Idempotent. Drops anything waiting.
+    func remove() {
+        NotificationCenter.default.removeObserver(self)
+        scrollView = nil
+        isLive = false
+        pending = nil
+    }
+
+    /// Runs `move`, which sets the scroll position: at once, or, when a coast had to be stopped
+    /// first, as soon as AppKit is done with it. `move` is told whether one was: the end of the
+    /// scroll was then announced with the position before the move.
+    func jump(_ move: @escaping @MainActor (_ stoppedCoast: Bool) -> Void) {
+        if !stopCoast(then: { _ in move(true) }) { move(false) }
+    }
+
+    /// Ends a coast because what is shown is about to change, for a caller that goes on at once.
+    /// `settled` runs when the coast is really over: before this returns, or later (true). By then
+    /// AppKit's last write may have undone the caller's own scrolling, for `settled` to put right.
+    /// Returns false, without calling it, if there was nothing to stop.
+    @discardableResult
+    func stop(settled: @escaping @MainActor (_ endedLater: Bool) -> Void) -> Bool { stopCoast(then: settled) }
+
+    /// Ends a coast because the contents are about to be replaced, and keeps the view at
+    /// `origin` afterward. The caller moves there itself at once, without waiting; if the stopped
+    /// coast's last write lands after that, this puts `origin` back — unless the user has started
+    /// a new scroll since.
+    func stopForReset(to origin: CGPoint) {
+        _ = stopCoast { [weak self] _ in
+            guard let self, !self.isLive, let scrollView = self.scrollView,
+                  scrollView.contentView.bounds.origin != origin else { return }
+            scrollView.contentView.setBoundsOrigin(origin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    /// Returns false when nothing was stopped. Otherwise `then` runs once the coast has ended,
+    /// before this returns (false) or later (true).
+    private func stopCoast(then: @escaping @MainActor (_ endedLater: Bool) -> Void) -> Bool {
+        guard isLive, NSEvent.pressedMouseButtons == 0,
+              let scrollView, let behavior = Self.stoppableBehavior(of: scrollView) else { return false }
+        _ = unsafe behavior.perform(Self.stopSelector)
+        guard isLive else {
+            // didEndLiveScroll arrived inside the stop, so AppKit's final write is done.
+            then(false)
+            return true
+        }
+        pendingGeneration += 1
+        let generation = pendingGeneration
+        pending = { then(true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.endTimeout) { [weak self] in
+            guard let self, generation == self.pendingGeneration, let pending = self.pending else { return }
+            self.pending = nil
+            self.log("No didEndLiveScroll after stopping a coast; continuing anyway.", level: .warning)
+            pending()
+        }
+        return true
+    }
+
+    /// The scroll view's scrolling behavior, if it can be stopped safely. Otherwise nil.
+    private static func stoppableBehavior(of scrollView: NSScrollView) -> NSObject? {
+        guard let ivar = unsafe class_getInstanceVariable(NSScrollView.self, "_scrollingBehavior"),
+              let ivarEncoding = unsafe ivar_getTypeEncoding(ivar),
+              unsafe String(cString: ivarEncoding).hasPrefix("@"),
+              let behavior = unsafe object_getIvar(scrollView, ivar) as? NSObject,
+              let method = unsafe class_getInstanceMethod(type(of: behavior), stopSelector),
+              let methodEncoding = unsafe method_getTypeEncoding(method),
+              unsafe String(cString: methodEncoding) == stopEncoding else { return nil }
+        return behavior
+    }
+
+    @objc private func liveScrollStarted(_ notification: Notification) { isLive = true }
+
+    @objc private func liveScrollEnded(_ notification: Notification) {
+        isLive = false
+        guard let pending else { return }
+        self.pending = nil
+        // One more turn, so every other didEndLiveScroll observer runs before the jump.
+        DispatchQueue.main.async { pending() }
     }
 }
 
@@ -6372,7 +6499,7 @@ extension NSControl.ControlSize {
 /// pasted, dropped or dictated. There is no alert sound, and the insertion point stays after what
 /// was accepted. A full field refuses more; it never pushes out what is already at its end.
 
-// MARK: InputFilter
+// MARK: TextInputFilter
 
 /// What a `FilteredTextField` accepts.
 ///
@@ -6380,7 +6507,7 @@ extension NSControl.ControlSize {
 /// the filter puts between them. `map` decides which characters are content, `accepts` which
 /// contents are allowed, and `present` adds the punctuation. Text is accepted a character at a
 /// time, so `accepts` must allow every beginning of what it allows ("12." on the way to "12.5").
-nonisolated struct InputFilter: Sendable {
+nonisolated struct TextInputFilter: Sendable {
     /// What to do with several characters arriving at once (a paste, a drop).
     enum Insertion: Sendable {
         /// Take whatever of it the filter accepts, as for typing.
@@ -6414,8 +6541,8 @@ nonisolated struct InputFilter: Sendable {
 
     /// The characters of `allowed`, at most `maxLength`. `lowercases` turns "A" into "a" rather
     /// than refusing it.
-    static func characters(_ allowed: Set<Character>, maxLength: Int, lowercases: Bool = false) -> InputFilter {
-        InputFilter(maxLength: maxLength, map: { character in
+    static func characters(_ allowed: Set<Character>, maxLength: Int, lowercases: Bool = false) -> TextInputFilter {
+        TextInputFilter(maxLength: maxLength, map: { character in
             if allowed.contains(character) { return character }
             guard lowercases, let lowered = character.lowercased().first, allowed.contains(lowered) else { return nil }
             return lowered
@@ -6426,14 +6553,14 @@ nonisolated struct InputFilter: Sendable {
     /// as nothing.
     static let digitCharacters = Set<Character>("0123456789")
 
-    static func digits(_ maxLength: Int) -> InputFilter { characters(digitCharacters, maxLength: maxLength) }
+    static func digits(_ maxLength: Int) -> TextInputFilter { characters(digitCharacters, maxLength: maxLength) }
 
     /// A TCP or UDP port: up to five digits.
     static let port = digits(5)
 
     /// A decimal number with at most this many digits on each side of the period.
-    static func decimal(whole: Int, fraction: Int) -> InputFilter {
-        InputFilter(maxLength: whole + fraction + 1,
+    static func decimal(whole: Int, fraction: Int) -> TextInputFilter {
+        TextInputFilter(maxLength: whole + fraction + 1,
                     map: { digitCharacters.contains($0) || $0 == "." ? $0 : nil },
                     accepts: { text in
             let parts = text.split(separator: ".", omittingEmptySubsequences: false)
@@ -6443,8 +6570,8 @@ nonisolated struct InputFilter: Sendable {
 
     /// Digits with a separator after every `size` of them, as in a time code. The separators are
     /// the field's: they can't be typed or deleted, only the digits around them.
-    static func grouped(digits: Int, by size: Int, separator: Character) -> InputFilter {
-        InputFilter(maxLength: digits, map: { digitCharacters.contains($0) ? $0 : nil }, present: { digits in
+    static func grouped(digits: Int, by size: Int, separator: Character) -> TextInputFilter {
+        TextInputFilter(maxLength: digits, map: { digitCharacters.contains($0) ? $0 : nil }, present: { digits in
             var text = ""
             for (index, digit) in digits.enumerated() {
                 if index > 0, index % size == 0 { text.append(separator) }
@@ -6456,8 +6583,8 @@ nonisolated struct InputFilter: Sendable {
 
     /// Text cleaned as a whole by `clean`, for a rule that already exists as a function (one
     /// that also normalizes, or substitutes characters). `clean` must leave clean text as it is.
-    static func sanitizing(maxLength: Int = .max, _ clean: @escaping @Sendable (String) -> String) -> InputFilter {
-        var filter = InputFilter(maxLength: maxLength, map: { $0 })
+    static func sanitizing(maxLength: Int = .max, _ clean: @escaping @Sendable (String) -> String) -> TextInputFilter {
+        var filter = TextInputFilter(maxLength: maxLength, map: { $0 })
         filter.sanitize = { String(clean($0).prefix(maxLength)) }
         return filter
     }
@@ -6526,12 +6653,12 @@ nonisolated struct InputFilter: Sendable {
 
 // MARK: Formatter
 
-/// Applies an `InputFilter` to every proposed change. One per field: AppKit keeps a field's
+/// Applies an `TextInputFilter` to every proposed change. One per field: AppKit keeps a field's
 /// display state in its formatter, and a shared one mixes the fields' up.
-nonisolated final class InputFilterFormatter: Formatter, @unchecked Sendable {
-    let filter: InputFilter
+nonisolated final class TextInputFilterFormatter: Formatter, @unchecked Sendable {
+    let filter: TextInputFilter
 
-    init(filter: InputFilter) {
+    init(filter: TextInputFilter) {
         self.filter = filter
         super.init()
     }
@@ -6602,10 +6729,11 @@ struct FilteredTextField: NSViewRepresentable {
         let advancedByTab: Bool
         /// Whether anything was typed or deleted while the field had the focus.
         let wasEdited: Bool
+        let field: NSTextField
     }
 
     @Binding var text: String
-    let filter: InputFilter
+    let filter: TextInputFilter
     var placeholder: String?
     var alignment: NSTextAlignment = .natural
     var font: NSFont = .systemFont(ofSize: NSFont.systemFontSize)
@@ -6644,7 +6772,7 @@ struct FilteredTextField: NSViewRepresentable {
             cell.isSelectable = true
             field.cell = cell
         }
-        field.formatter = InputFilterFormatter(filter: filter)
+        field.formatter = TextInputFilterFormatter(filter: filter)
         field.delegate = context.coordinator
         field.isBordered = false
         field.isBezeled = true
@@ -6745,7 +6873,8 @@ struct FilteredTextField: NSViewRepresentable {
             guard let onEndEditing = parent.onEndEditing else { return }
             // Here and not on the key press: AppKit writes its editor back into the field as the
             // edit ends, which would undo a change made before.
-            let end = EndOfEditing(text: field.stringValue, advancedByTab: Self.isForwardTab(notification), wasEdited: edited)
+            let end = EndOfEditing(text: field.stringValue, advancedByTab: Self.isForwardTab(notification),
+                                   wasEdited: edited, field: field)
             guard let replacement = onEndEditing(end) else { return }
             if field.stringValue != replacement { field.stringValue = replacement }
             publish(replacement)
@@ -8137,7 +8266,8 @@ extension View {
 // MARK: - ━━━━━━━━━━ 15. FileDrop ━━━━━━━━━━
 ///
 ///   content.background(FileDropView(isTargeted: $isTargeted) { urls in open(urls) })
-///   let view = FileDropNSView(); view.onDrop = { … }           // AppKit
+///   let view = FileDropNSView(); view.onDrop = { … }           // AppKit; or its content, with
+///                                                              // passesClicks off
 ///
 /// Takes files dropped on it, and nothing else: clicks go through to what is below. The files are
 /// read from the pasteboard as they are dropped, which is also what gives a sandboxed app access
@@ -8191,11 +8321,15 @@ final class FileDropNSView: NSView {
         registerForDraggedTypes([.fileURL])
     }
 
-    /// Drags don't ask.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    /// Whether clicks go through the view to what is behind it. Off for one that is itself the
+    /// container of what is shown, whose own views need them. Drags don't ask.
+    var passesClicks = true
+
+    override func hitTest(_ point: NSPoint) -> NSView? { passesClicks ? nil : super.hitTest(point) }
 
     private func files(in sender: any NSDraggingInfo) -> [URL] {
-        guard isEnabled else { return [] }
+        // Not behind a sheet, which has to be dealt with first; AppKit still brings drags here.
+        guard isEnabled, sender.draggingDestinationWindow?.attachedSheet == nil else { return [] }
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         return accepts.map { urls.filter($0) } ?? urls
     }

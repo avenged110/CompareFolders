@@ -110,20 +110,7 @@ enum RevealInFinder {
         from window: NSWindow?,
         proceed: @escaping () -> Void
     ) {
-        let alert = NSAlert()
-        alert.messageText = plan.question
-        alert.informativeText = plan.explanation
-        // The first button added is the rightmost and the default, so Open is
-        // added first to be the highlighted one. AppKit gives a button titled
-        // "Cancel" the Escape key of its own accord.
-        alert.addButton(withTitle: "Open")
-        alert.addButton(withTitle: "Cancel")
-
-        guard let window else {
-            if alert.runModal() == .alertFirstButtonReturn { proceed() }
-            return
-        }
-        alert.beginSheetModal(for: window) { response in
+        NSAlert(plan.question, plan.explanation, buttons: ["Open", "Cancel"]).present(on: window) { response in
             if response == .alertFirstButtonReturn { proceed() }
         }
     }

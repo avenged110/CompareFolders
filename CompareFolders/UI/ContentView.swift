@@ -56,30 +56,38 @@ struct ContentView: View {
                     ResultsOutlineView(session: session)
                 }
             } else if session.isRunning {
-                TablePlaceholder(
+                Placeholder(
                     emblem: .progress,
                     title: "Comparing…",
-                    message: describe(session.progress))
+                    message: describe(session.progress),
+                    style: .compact)
+                    .background(.background)
             } else if let failure = session.failure {
-                TablePlaceholder(
+                Placeholder(
                     emblem: .symbol("exclamationmark.triangle.fill"),
                     title: "Comparison Failed",
-                    message: failure)
+                    message: failure,
+                    style: .compact)
+                    .background(.background)
             } else if session.canCompare {
                 // Both folders are chosen and there is nothing on screen:
                 // either they have not been compared yet, or a comparison was
                 // stopped, which discards what it had gathered. Telling the
                 // user to choose folders in that state names the one thing
                 // they have already done.
-                TablePlaceholder(
+                Placeholder(
                     emblem: .symbol("folder.fill.badge.gearshape"),
                     title: "Ready to Compare",
-                    message: "Click Compare to compare the two folders.")
+                    message: "Click Compare to compare the two folders.",
+                    style: .compact)
+                    .background(.background)
             } else {
-                TablePlaceholder(
+                Placeholder(
                     emblem: .symbol("folder.fill.badge.questionmark"),
                     title: "Choose Folders",
-                    message: "Select a folder on each side, then click Compare.")
+                    message: "Select a folder on each side, then click Compare.",
+                    style: .compact)
+                    .background(.background)
             }
         }
         // The shadows the chrome above and below casts onto the list, results
@@ -107,7 +115,7 @@ struct ContentView: View {
     private var emptyResults: some View {
         let total = session.summary.total
         let blocked = session.isBlocked
-        TablePlaceholder(
+        Placeholder(
             emblem: .symbol(blocked
                             ? "exclamationmark.triangle.fill"
                             : "line.3.horizontal.decrease.circle.fill"),
@@ -118,7 +126,9 @@ struct ContentView: View {
                 ? "One or both folders could not be read. Further details below."
                 : (total == 0
                    ? nil
-                   : "\(total.formatted()) items were compared."))
+                   : "\(total.formatted()) items were compared."),
+                    style: .compact)
+                    .background(.background)
     }
 
     /// What the progress readout says while a comparison runs.

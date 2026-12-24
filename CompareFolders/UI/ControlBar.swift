@@ -63,8 +63,7 @@ struct ControlBar: View {
             Spacer(minLength: 12)
             settingsMenu
             filterMenu
-            SearchField(placeholder: "Filter by name",
-                        text: $session.filter.searchText)
+            FilterField("Filter by name", text: $session.filter.searchText)
                 .frame(width: 260)
         }
         // Quick enough to feel like the button was always going to be there,
