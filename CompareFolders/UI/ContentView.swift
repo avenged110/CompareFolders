@@ -39,10 +39,10 @@ struct ContentView: View {
         // document, but there is no document here — and with several tabs
         // open, a constant title is what keeps the app identifiable.
         .navigationTitle("Compare Folders")
-        // Closing the tab stops its comparison. The task keeps the session
-        // alive, so a byte-for-byte pass would otherwise go on reading both
-        // folders to the end with no window left to show it or to stop it.
-        .windowIdentity(tabTitle: session.tabTitle) { session.cancel() }
+        // Closing the tab stops its comparison and lets go of its results,
+        // neither of which happens by itself: a running comparison keeps the
+        // session alive, and so does SwiftUI, until another window comes along.
+        .windowIdentity(tabTitle: session.tabTitle) { session.close() }
         .focusedSceneValue(\.comparisonSession, session)
     }
 

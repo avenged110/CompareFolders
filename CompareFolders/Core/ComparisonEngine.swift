@@ -79,73 +79,91 @@ enum ComparisonEngine {
         let cancellation = CancellationFlag()
 
         return try await withTaskCancellationHandler {
-            let leftCount = Counter()
-            let rightCount = Counter()
+            var (results, pending) = try await scanAndMatch(
+                leftRoot: leftRoot, rightRoot: rightRoot, options: options,
+                cancellation: cancellation, progress: progress)
 
-            @Sendable func reportScanning() {
-                progress(.scanning(items: leftCount.value + rightCount.value))
-            }
-
-            // Both sides are scanned at once. When they live on different
-            // volumes this is close to a straight halving of the wall time,
-            // and when they share one it costs nothing measurable.
-            async let leftScan = blocking {
-                DirectoryScanner.scan(rootPath: leftRoot, cancellation: cancellation) {
-                    leftCount.set($0)
-                    reportScanning()
-                }
-            }
-            async let rightScan = blocking {
-                DirectoryScanner.scan(rootPath: rightRoot, cancellation: cancellation) {
-                    rightCount.set($0)
-                    reportScanning()
-                }
-            }
-
-            let left = await leftScan
-            let right = await rightScan
-            try Task.checkCancellation()
-
-            var diagnostics = left.diagnostics + right.diagnostics
-            guard let leftTree = left.tree, let rightTree = right.tree else {
-                return ComparisonResults(
-                    leftRoot: leftRoot, rightRoot: rightRoot, rows: [],
-                    diagnostics: diagnostics)
-            }
-
-            progress(.matching)
-            let walk = await blocking {
-                FolderComparator.compare(
-                    left: leftTree, right: rightTree,
-                    options: options, cancellation: cancellation)
-            }
-            try Task.checkCancellation()
-
-            var rows = walk.rows
-            if !walk.pending.isEmpty {
+            if !pending.isEmpty {
                 // Each pair reads one file from either side at once, so the
                 // slower of the two devices is what the width has to suit.
-                let outcome = try await compareContents(
-                    walk.pending, into: &rows,
+                try await compareContents(
+                    pending, in: &results,
                     medium: StorageMedium.moreCautious(
-                        StorageMedium.atPath(leftTree.rootPath),
-                        StorageMedium.atPath(rightTree.rootPath)),
+                        StorageMedium.atPath(results.leftRoot),
+                        StorageMedium.atPath(results.rightRoot)),
                     cancellation: cancellation, progress: progress)
-                diagnostics.append(contentsOf: outcome)
             }
 
-            return ComparisonResults(
-                leftRoot: leftTree.rootPath, rightRoot: rightTree.rootPath,
-                rows: rows,
-                // Ordered once over the whole set. Each side's scan sorts its
-                // own, but the content phase appends in whatever order the
-                // reads finished in, and the two sides' lists are simply
-                // concatenated — so without this the bar the user reads is
-                // partly ordered by chance.
-                diagnostics: Diagnostic.ordered(diagnostics))
+            // Ordered once over the whole set. Each side's scan sorts its
+            // own, but the content phase appends in whatever order the
+            // reads finished in, and the two sides' lists are simply
+            // concatenated — so without this the bar the user reads is
+            // partly ordered by chance.
+            results.diagnostics = Diagnostic.ordered(results.diagnostics)
+            return results
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    /// Everything short of reading files: the rows, and which of them have
+    /// bytes still to compare.
+    ///
+    /// A function of its own so that the two scanned trees are gone by the time
+    /// it returns. The rows need nothing from them, and a byte-for-byte pass
+    /// over a large pair of folders can go on for an hour.
+    private static func scanAndMatch(
+        leftRoot: String,
+        rightRoot: String,
+        options: ComparisonOptions,
+        cancellation: CancellationFlag,
+        progress: @escaping @Sendable (ComparisonProgress) -> Void
+    ) async throws -> (ComparisonResults, pending: [Int32]) {
+        let leftCount = Counter()
+        let rightCount = Counter()
+
+        @Sendable func reportScanning() {
+            progress(.scanning(items: leftCount.value + rightCount.value))
+        }
+
+        // Both sides are scanned at once. When they live on different
+        // volumes this is close to a straight halving of the wall time,
+        // and when they share one it costs nothing measurable.
+        async let leftScan = blocking {
+            DirectoryScanner.scan(rootPath: leftRoot, cancellation: cancellation) {
+                leftCount.set($0)
+                reportScanning()
+            }
+        }
+        async let rightScan = blocking {
+            DirectoryScanner.scan(rootPath: rightRoot, cancellation: cancellation) {
+                rightCount.set($0)
+                reportScanning()
+            }
+        }
+
+        let left = await leftScan
+        let right = await rightScan
+        try Task.checkCancellation()
+
+        let diagnostics = left.diagnostics + right.diagnostics
+        guard let leftTree = left.tree, let rightTree = right.tree else {
+            return (ComparisonResults(
+                leftRoot: leftRoot, rightRoot: rightRoot, rows: [],
+                diagnostics: diagnostics), [])
+        }
+
+        progress(.matching)
+        let walk = await blocking {
+            FolderComparator.compare(
+                left: leftTree, right: rightTree,
+                options: options, cancellation: cancellation)
+        }
+        try Task.checkCancellation()
+
+        return (ComparisonResults(
+            leftRoot: leftTree.rootPath, rightRoot: rightTree.rootPath,
+            rows: walk.rows, diagnostics: diagnostics), walk.pending)
     }
 
     // MARK: - Byte-exact phase
@@ -157,7 +175,7 @@ enum ComparisonEngine {
         let diagnostics: [Diagnostic]
     }
 
-    /// Reads every matched pair of files and folds the findings back into `rows`.
+    /// Reads every matched pair of files and folds the findings into `results`.
     ///
     /// Cancellation is checked before every file, and the flag is handed down
     /// into the reads themselves, so pressing Stop during a byte-for-byte pass
@@ -169,26 +187,29 @@ enum ComparisonEngine {
     /// device queue busy — how many is a property of the device, and
     /// `StorageMedium.contentWidth` explains each of the three answers.
     private static func compareContents(
-        _ jobs: [PendingContentCheck],
-        into rows: inout [ComparisonRow],
+        _ pending: [Int32],
+        in results: inout ComparisonResults,
         medium: StorageMedium,
         cancellation: CancellationFlag,
         progress: @escaping @Sendable (ComparisonProgress) -> Void
-    ) async throws -> [Diagnostic] {
+    ) async throws {
+        defer { ContentComparison.releaseBuffers() }
+
         // Smallest first. The same files get read either way and the run takes
         // exactly as long, but the count climbs immediately instead of sitting
         // still behind whichever large file the walk happened to reach first —
         // and a user watching a readout that has not moved cannot tell a slow
         // comparison from a stuck one.
-        let jobs = jobs.sorted { bytesToRead(of: $0) < bytesToRead(of: $1) }
+        let jobs = pending
+            .map { (row: Int($0), bytes: bytesToRead(for: results.rows[Int($0)])) }
+            .sorted { $0.bytes < $1.bytes }
 
         let total = jobs.count
-        let totalBytes = jobs.reduce(UInt64(0)) { $0 + bytesToRead(of: $1) }
+        let totalBytes = jobs.reduce(UInt64(0)) { $0 + $1.bytes }
         let width = medium.contentWidth
         let done = Counter()
         let bytes = ByteCounter()
         let ration = ReportRation(milliseconds: 100)
-        var diagnostics: [Diagnostic] = []
 
         @Sendable func report() {
             progress(.readingContents(
@@ -201,14 +222,23 @@ enum ComparisonEngine {
         try await withThrowingTaskGroup(of: ContentOutcome.self) { group in
             var next = 0
 
-            func addTask(_ job: PendingContentCheck) {
-                let expected = bytesToRead(of: job)
+            /// Starts on the next pair, if there is one.
+            func addNext() {
+                guard next < total else { return }
+                let job = jobs[next]
+                next += 1
+                // Both sides are there: the walk only lists matched pairs.
+                let row = results.rows[job.row]
+                guard let left = results.absolutePath(of: row, on: .left),
+                      let right = results.absolutePath(of: row, on: .right),
+                      let leftAttributes = row.leftAttributes,
+                      let rightAttributes = row.rightAttributes else { return }
                 group.addTask {
                     let result = await blocking {
                         ContentComparison.compare(
-                            left: job.leftPath, right: job.rightPath,
-                            attributes: job.leftAttributes,
-                            otherAttributes: job.rightAttributes,
+                            left: left, right: right,
+                            attributes: leftAttributes,
+                            otherAttributes: rightAttributes,
                             medium: medium,
                             cancellation: cancellation,
                             onBytesCompared: { amount in
@@ -220,32 +250,24 @@ enum ComparisonEngine {
                     // there, so the bytes it never looked at are credited now.
                     // Without this the total the bar is measured against could
                     // never be reached and the bar would stall short of full.
-                    bytes.add(expected - min(expected, result.bytesCompared))
+                    bytes.add(job.bytes - min(job.bytes, result.bytesCompared))
                     let completed = done.increment()
                     if completed == total || ration.due() { report() }
                     return ContentOutcome(
-                        rowIndex: job.rowIndex,
+                        rowIndex: job.row,
                         flags: result.flags,
                         diagnostics: result.diagnostics)
                 }
             }
 
-            while next < min(width, total) {
-                addTask(jobs[next])
-                next += 1
-            }
+            for _ in 0 ..< width { addNext() }
             while let outcome = try await group.next() {
                 try Task.checkCancellation()
-                rows[outcome.rowIndex].flags.formUnion(outcome.flags)
-                diagnostics.append(contentsOf: outcome.diagnostics)
-                if next < total {
-                    addTask(jobs[next])
-                    next += 1
-                }
+                results.rows[outcome.rowIndex].flags.formUnion(outcome.flags)
+                results.diagnostics.append(contentsOf: outcome.diagnostics)
+                addNext()
             }
         }
-
-        return diagnostics
     }
 
     /// How many bytes a pair will actually be read for.
@@ -253,15 +275,13 @@ enum ComparisonEngine {
     /// Zero on either fork whose two sides are already of different sizes:
     /// that is proof of a difference on its own and the fork is never opened.
     /// Counting it would put work into the total that nobody ever does.
-    private static func bytesToRead(of job: PendingContentCheck) -> UInt64 {
-        guard !job.leftAttributes.kind.isSymbolicLink else { return 0 }
+    private static func bytesToRead(for row: ComparisonRow) -> UInt64 {
+        guard !row.kind.isSymbolicLink,
+              let left = row.leftAttributes, let right = row.rightAttributes
+        else { return 0 }
         var count: UInt64 = 0
-        if job.leftAttributes.dataSize == job.rightAttributes.dataSize {
-            count += job.leftAttributes.dataSize
-        }
-        if job.leftAttributes.resourceSize == job.rightAttributes.resourceSize {
-            count += job.leftAttributes.resourceSize
-        }
+        if left.dataSize == right.dataSize { count += left.dataSize }
+        if left.resourceSize == right.resourceSize { count += left.resourceSize }
         return count
     }
 }

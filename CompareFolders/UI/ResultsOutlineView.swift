@@ -95,6 +95,7 @@ struct ResultsOutlineView: NSViewRepresentable {
         outlineView.menu = menu
 
         coordinator.outlineView = outlineView
+        outlineView.isUpToDate = { [weak coordinator] in coordinator?.isUpToDate == true }
         scrollView.documentView = outlineView
 
         // The center divider is an overlay rather than a grid line so it marks
@@ -188,6 +189,8 @@ struct ResultsOutlineView: NSViewRepresentable {
             self.session = session
         }
 
+        fileprivate var isUpToDate: Bool { displayedRevision == session.revision }
+
         func syncIfNeeded() {
             guard let outlineView else { return }
             guard session.revision != displayedRevision else { return }
@@ -263,7 +266,7 @@ struct ResultsOutlineView: NSViewRepresentable {
                 return
             }
             session.selectionChanged(to: outlineView.selectedRowIndexes.compactMap {
-                (outlineView.item(atRow: $0) as? RowNode)?.row.id
+                (outlineView.item(atRow: $0) as? RowNode)?.id
             })
         }
 
@@ -353,8 +356,8 @@ extension FolderSide {
 }
 
 /// The outline view itself, with three behaviors `NSOutlineView` does not
-/// provide: a click in the inset side margins deselects, a click anywhere in an
-/// already-selected folder works its disclosure triangle, and very large
+/// provide: a click in the inset side margins deselects, a click anywhere in the
+/// one selected folder works its disclosure triangle, and very large
 /// folders open and close without the long stall and the empty gap that the
 /// stock implementation gives them.
 private final class ResultsOutline: NSOutlineView {
@@ -379,23 +382,26 @@ private final class ResultsOutline: NSOutlineView {
         //
         // Only on a row that was already selected: the first click on a row is
         // how it gets selected, and folding a folder shut as a side effect of
-        // selecting it would be worse than the aiming. And only a plain click:
+        // selecting it would be worse than the aiming. Only when it is all that
+        // is selected: among several, the click picks it out from the others,
+        // as in any other list. And only a plain click:
         // with ⌘, ⇧ or ⌃ down it is a change to the selection, or a request
         // for the contextual menu.
         if event.clickCount == 1, clicked >= 0,
            event.modifierFlags.isDisjoint(with: [.command, .shift, .control]),
-           selectedRowIndexes.contains(clicked),
+           selectedRowIndexes == IndexSet(integer: clicked),
            let node = item(atRow: clicked) as? RowNode, node.isExpandable,
            // The triangle itself is left to AppKit, which does more with it
            // than this does — option-clicking it opens the whole subtree.
            !frameOfOutlineCell(atRow: clicked).contains(point),
            let triangle = disclosureButton(inRow: clicked) {
-            // The triangle's own button, clicked. Not `collapseItem` — calling
-            // that directly changes the rows without animating them, because
-            // the animation belongs to the control's action, not to the method.
-            // Pressing the button is the only way to get *exactly* what
-            // clicking it gives, this and everything else it does.
-            triangle.performClick(nil)
+            // The triangle's own action, sent by the triangle. Not
+            // `collapseItem` — calling that directly changes the rows without
+            // animating them, because the animation belongs to the control's
+            // action, not to the method. And not `performClick`, which gives
+            // the same result but holds up the main thread for a tenth of a
+            // second to show the button pressed.
+            triangle.sendAction(triangle.action, to: triangle.target)
             return
         }
 
@@ -418,22 +424,25 @@ private final class ResultsOutline: NSOutlineView {
         return search(rowView)
     }
 
-    // MARK: - Large folders
+    // MARK: - Opening and closing
 
-    /// Folders whose contents were thrown away to close them quickly, and the
-    /// folders inside each that the user had shut by hand.
-    private var discarded: [ObjectIdentifier: [RowNode]] = [:]
+    /// The folders the user has closed. Every other folder is meant to be open.
+    ///
+    /// Kept because `NSOutlineView` forgets: a folder whose rows are taken
+    /// out of the list comes back closed, whatever it was before. This is what
+    /// `openRemaining` goes by to put everything back as the user left it.
+    private var closed: [ObjectIdentifier: RowNode] = [:]
 
     /// Folders part-way through a staged open or close, whose
-    /// `visibleChildren` is for the moment a shortened list.
+    /// `visibleChildren` may for the moment be a shortened list.
     ///
     /// The stages take about a third of a second, which is long enough for a
     /// second click on the same triangle. That one is carried out plainly:
     /// staging it as well would take the shortened list for the whole of it.
     private var staged: Set<ObjectIdentifier> = []
 
-    /// True while performing a later stage of a staged open or close, so the
-    /// re-entrant call does the plain AppKit thing and nothing else.
+    /// True while this class is itself opening and closing folders, so the
+    /// re-entrant calls do the plain AppKit thing and nothing else.
     private var isStaging = false
 
     /// Which set of rows the staged work below is operating on.
@@ -442,14 +451,20 @@ private final class ResultsOutline: NSOutlineView {
     /// filter change or a fresh comparison in the middle of one replaces the
     /// rows underneath it. Stamping each stage means the later ones can tell
     /// that the list they were working on is gone — otherwise they would go on
-    /// to insert and remove rows in an outline that has since been reloaded,
-    /// and to put back a `visibleChildren` the filter had just recomputed.
+    /// to insert and remove rows in an outline that has since been reloaded.
     private var generation = 0
 
-    /// Discards that bookkeeping, for when the rows it refers to are about to
+    /// Whether the rows on screen are still the session's current ones.
+    ///
+    /// The session replaces its rows a moment before the outline is told to
+    /// reload them. A stage landing in that moment would put a list from the
+    /// old filter over one the new filter has just worked out.
+    var isUpToDate: () -> Bool = { true }
+
+    /// Discards all of the above, for when the rows it refers to are about to
     /// stop existing.
     func forgetDeferredState() {
-        discarded.removeAll()
+        closed.removeAll()
         staged.removeAll()
         generation &+= 1
     }
@@ -458,6 +473,56 @@ private final class ResultsOutline: NSOutlineView {
     /// as it turns out — the least that `NSTableView` will animate at all.
     private var windowful: Int {
         max(1, rows(in: visibleRect).length)
+    }
+
+    /// A folder's list, shortened to its first `kept` children for a while.
+    private struct Cut {
+        let folder: RowNode
+        let all: [RowNode]
+        let kept: Int
+    }
+
+    /// Where to shorten the lists inside `node` so that it comes to about a
+    /// windowful of rows, however they are nested. Innermost first; empty if
+    /// it is no larger than that to begin with.
+    ///
+    /// The rows are counted off in the order they are listed, so only the ones
+    /// past the bottom of the window are ever left out. That shortens at most
+    /// one folder per level: the ones the last row counted is inside.
+    ///
+    /// - Parameter isOpen: Whether the rows inside a folder count.
+    private func cuts(in node: RowNode, where isOpen: (RowNode) -> Bool) -> [Cut] {
+        var cuts: [Cut] = []
+        var left = windowful
+        func visit(_ folder: RowNode) {
+            let all = folder.visibleChildren
+            for (index, child) in all.enumerated() {
+                // Never down to nothing: a folder with no children at all
+                // would lose its triangle.
+                if left <= 0 && index > 0 {
+                    cuts.append(Cut(folder: folder, all: all, kept: index))
+                    return
+                }
+                left -= 1
+                if child.isExpandable && isOpen(child) { visit(child) }
+            }
+        }
+        visit(node)
+        return cuts
+    }
+
+    private func isMeantToBeOpen(_ node: RowNode) -> Bool {
+        node.isExpandable && closed[ObjectIdentifier(node)] == nil
+    }
+
+    /// Records a folder, and with `deep` every folder inside it, as opened or
+    /// closed by the user. Filtered-out ones too, which costs nothing.
+    private func record(_ node: RowNode, open: Bool, deep: Bool) {
+        closed[ObjectIdentifier(node)] = open ? nil : node
+        guard deep else { return }
+        for child in node.children where !child.children.isEmpty {
+            record(child, open: open, deep: true)
+        }
     }
 
     /// Closes a folder of any size in a fixed amount of work, with the rows on
@@ -472,198 +537,211 @@ private final class ResultsOutline: NSOutlineView {
     /// appearing from nowhere at the end of it.
     ///
     /// So the folder is emptied out of sight first, down to the screenful that
-    /// is actually being looked at, and only that screenful is animated. Three
-    /// things make it work, and all three were arrived at by measuring:
+    /// is actually being looked at, and only that screenful is animated. Two
+    /// things make it work, and both were arrived at by measuring:
     ///
     /// * **Nothing happens in this turn of the run loop.** The click that got
     ///   us here is running inside a transaction of AppKit's own, and any row
     ///   change made inside it is folded together with the collapse that
     ///   follows — which animates everything from where it was *before* the
     ///   trim, restoring the whole problem.
-    /// * **Whole children only.** Shortening a list further down the tree takes
-    ///   away rows that are on screen, which is a worse fault than any missing
-    ///   animation: content vanishing between one frame and the next.
     /// * **A screenful is the floor as well as the ceiling.** `NSTableView`
     ///   declines to animate a removal smaller than the window, so trimming
     ///   past that point buys nothing and loses the animation.
     override func collapseItem(_ item: Any?, collapseChildren: Bool) {
-        guard !isStaging, !collapseChildren, let node = item as? RowNode,
-              !staged.contains(ObjectIdentifier(node)), row(forItem: node) >= 0
-        else { super.collapseItem(item, collapseChildren: collapseChildren); return }
-
-        let all = node.visibleChildren
-        var kept = 0
-        var covered = 0
-        let want = windowful
-        while kept < all.count && covered < want {
-            covered += 1
-            if isItemExpanded(all[kept]) {
-                covered += rowsUnder(all[kept], cap: want - covered)
-            }
-            kept += 1
+        guard !isStaging, let node = item as? RowNode else {
+            super.collapseItem(item, collapseChildren: collapseChildren)
+            return
         }
-        guard kept < all.count else {
-            super.collapseItem(node, collapseChildren: false); return
-        }
+        record(node, open: false, deep: collapseChildren)
 
-        // Taken while the folder is still open, because this is the only moment
-        // `NSOutlineView` will answer for it: once the rows are gone, so is its
-        // memory of which folders inside them were open. Recorded the short way
-        // round — the ones that are *shut* — since a comparison starts with
-        // everything open and shutting one is the deliberate act.
-        var closed: [RowNode] = []
-        var folders = 0
-        func record(_ folder: RowNode) {
-            for child in folder.visibleChildren where child.isExpandable {
-                folders += 1
-                if isItemExpanded(child) { record(child) } else { closed.append(child) }
-            }
+        guard !staged.contains(ObjectIdentifier(node)),
+              row(forItem: node) >= 0, isItemExpanded(node) else {
+            staging { super.collapseItem(node, collapseChildren: collapseChildren) }
+            return
         }
-        record(node)
-
-        let stamp = generation
-        staged.insert(ObjectIdentifier(node))
-        onNextTurn { [weak self] in
-            self?.trimAndClose(node, all: all, kept: kept,
-                               closed: folders > 0 ? closed : nil, stamp: stamp)
-        }
-    }
-
-    private func trimAndClose(
-        _ node: RowNode, all: [RowNode], kept: Int, closed: [RowNode]?, stamp: Int
-    ) {
-        // Nothing has been touched yet, so an abandoned stage leaves the rows
-        // exactly as whatever replaced them left them.
-        guard stamp == generation else { return }
-        // Its parent may have been closed since, taking its rows along.
-        guard row(forItem: node) >= 0, isItemExpanded(node) else {
-            staged.remove(ObjectIdentifier(node))
+        let cuts = cuts(in: node, where: isItemExpanded)
+        guard !cuts.isEmpty else {
+            staging { super.collapseItem(node, collapseChildren: collapseChildren) }
             return
         }
 
+        begin(cuts, in: node)
+        nextStage { [weak self] in
+            self?.trimAndClose(node, cuts: cuts, deep: collapseChildren)
+        }
+    }
+
+    private func trimAndClose(_ node: RowNode, cuts: [Cut], deep: Bool) {
         // Everything below the window, dropped without animation. None of it is
         // on screen, so none of it is seen to go.
-        node.visibleChildren = Array(all[..<kept])
-        removeItems(at: IndexSet(kept..<all.count), inParent: node, withAnimation: [])
-
-        onNextTurn { [weak self] in
-            guard let self, stamp == self.generation else { return }
-            self.isStaging = true
-            // Through the animator, which is how AppKit documents animating an
-            // outline and the only call that actually animates one.
-            self.animator().collapseItem(node)
-            self.isStaging = false
-            self.afterAnimating { [weak self] in
-                guard let self, stamp == self.generation else { return }
-                // Put the list back now the folder is shut and owns no rows, so
-                // nothing is left holding a shortened one: a folder in that
+        withoutAnimation {
+            for cut in cuts where isShowingContents(of: cut.folder) {
+                cut.folder.visibleChildren = Array(cut.all[..<cut.kept])
+                removeItems(at: IndexSet(cut.kept ..< cut.all.count),
+                            inParent: cut.folder, withAnimation: [])
+            }
+        }
+        nextStage { [weak self] in
+            guard let self else { return }
+            staging { self.animated.collapseItem(node, collapseChildren: deep) }
+            nextStage(afterAnimating: true) { [weak self] in
+                // Put the lists back now the folder is shut and owns no rows,
+                // so nothing is left holding a shortened one: a folder in that
                 // state stops its own parent animating later.
-                self.restore(node, to: all)
-                if let closed { self.discarded[ObjectIdentifier(node)] = closed }
-                // Opened again in the meantime: finish that opening too.
-                if self.isItemExpanded(node) { self.reopenDiscarded(node) }
+                self?.end(cuts, in: node)
             }
         }
     }
 
     /// Opens a folder of any size in a fixed amount of work.
     ///
-    /// The seconds between the click and a huge folder opening are
+    /// The wait between the click and a huge folder opening is
     /// `NSOutlineView` inserting every one of those rows before it will draw
     /// anything. Only a screenful goes in to begin with — which is all that can
     /// be looked at — and the rest follows once the animation has played, off
     /// the bottom of the window where its arrival cannot be seen.
     override func expandItem(_ item: Any?, expandChildren: Bool) {
-        guard !isStaging, !expandChildren, let node = item as? RowNode,
-              !staged.contains(ObjectIdentifier(node)), row(forItem: node) >= 0
-        else { super.expandItem(item, expandChildren: expandChildren); return }
-
-        let all = node.visibleChildren
-        let stamp = generation
-        guard all.count > windowful else {
-            super.expandItem(node, expandChildren: false)
-            onNextTurn { [weak self] in
-                guard let self, stamp == self.generation else { return }
-                self.reopenDiscarded(node)
-            }
+        guard !isStaging, let node = item as? RowNode else {
+            super.expandItem(item, expandChildren: expandChildren)
             return
         }
-        staged.insert(ObjectIdentifier(node))
-        onNextTurn { [weak self] in self?.trimAndOpen(node, all: all, stamp: stamp) }
+        record(node, open: true, deep: expandChildren)
+
+        guard !staged.contains(ObjectIdentifier(node)),
+              row(forItem: node) >= 0, !isItemExpanded(node) else {
+            staging { super.expandItem(node, expandChildren: false) }
+            openRemaining(in: node)
+            return
+        }
+        let cuts = cuts(in: node, where: isMeantToBeOpen)
+        guard !cuts.isEmpty else {
+            staging { openAnimated(node) }
+            return
+        }
+
+        begin(cuts, in: node)
+        nextStage { [weak self] in self?.trimAndOpen(node, cuts: cuts) }
     }
 
-    private func trimAndOpen(_ node: RowNode, all: [RowNode], stamp: Int) {
-        guard stamp == generation else { return }
-
+    private func trimAndOpen(_ node: RowNode, cuts: [Cut]) {
         // The folder is shut, so this takes no rows away from anything. It only
         // decides how many the opening will put in.
-        let kept = windowful
-        withoutAnimation {
-            node.visibleChildren = Array(all[..<kept])
-            reloadItem(node, reloadChildren: true)
+        if !isItemExpanded(node) {
+            withoutAnimation {
+                for cut in cuts { cut.folder.visibleChildren = Array(cut.all[..<cut.kept]) }
+                reloadItem(node, reloadChildren: true)
+            }
         }
-        onNextTurn { [weak self] in
-            guard let self, stamp == self.generation else { return }
-            self.isStaging = true
-            self.animator().expandItem(node)
-            self.isStaging = false
-            self.afterAnimating { [weak self] in
-                guard let self, stamp == self.generation else { return }
-                // Closed again, or its parent was: there are no rows to add,
-                // only the whole list to put back.
-                guard self.row(forItem: node) >= 0, self.isItemExpanded(node) else {
-                    self.restore(node, to: all)
-                    return
+        nextStage { [weak self] in
+            guard let self else { return }
+            if isMeantToBeOpen(node) { staging { self.openAnimated(node) } }
+            nextStage(afterAnimating: true) { [weak self] in
+                self?.end(cuts, in: node)
+            }
+        }
+    }
+
+    /// Opens a folder small enough to open at once, and what is open inside it.
+    private func openAnimated(_ node: RowNode) {
+        if !isItemExpanded(node) { animated.expandItem(node) }
+        for child in node.visibleChildren where child.isExpandable {
+            if isMeantToBeOpen(child) {
+                openAnimated(child)
+            } else if isItemExpanded(child) {
+                // Closed along with a folder around it, which AppKit does not
+                // carry through to what is inside an already closed one.
+                animated.collapseItem(child)
+            }
+        }
+    }
+
+    private func begin(_ cuts: [Cut], in node: RowNode) {
+        staged.insert(ObjectIdentifier(node))
+        for cut in cuts { staged.insert(ObjectIdentifier(cut.folder)) }
+    }
+
+    /// Ends a folder's staging: every list is whole again, and what is left to
+    /// open inside it is opened.
+    private func end(_ cuts: [Cut], in node: RowNode) {
+        withoutAnimation {
+            for cut in cuts where cut.folder.visibleChildren.count < cut.all.count {
+                cut.folder.visibleChildren = cut.all
+                if isShowingContents(of: cut.folder) {
+                    insertItems(at: IndexSet(cut.kept ..< cut.all.count),
+                                inParent: cut.folder, withAnimation: [])
+                } else {
+                    reloadItem(cut.folder, reloadChildren: true)
                 }
-                self.staged.remove(ObjectIdentifier(node))
-                self.withoutAnimation {
-                    node.visibleChildren = all
-                    self.insertItems(at: IndexSet(kept..<all.count),
-                                     inParent: node, withAnimation: [])
+            }
+        }
+        staged.remove(ObjectIdentifier(node))
+        for cut in cuts { staged.remove(ObjectIdentifier(cut.folder)) }
+        openRemaining(in: node)
+    }
+
+    /// Whether a folder's children are in the list at present.
+    private func isShowingContents(of node: RowNode) -> Bool {
+        row(forItem: node) >= 0 && isItemExpanded(node)
+    }
+
+    /// Opens every folder inside `node`, itself open by now, that is meant to
+    /// be open and is not.
+    ///
+    /// All at once, and then the folders the user had closed are closed again:
+    /// opening thousands of folders one at a time takes `NSOutlineView` several
+    /// times as long. Unless there are more closed ones than others, when
+    /// opening the others is the shorter way round.
+    ///
+    /// For tens of thousands of rows this is still a few tenths of a second,
+    /// which is why it comes last, once the folder is open on screen. Spreading
+    /// it over many turns was tried, and took seconds instead.
+    private func openRemaining(in node: RowNode) {
+        guard isMeantToBeOpen(node), isShowingContents(of: node) else { return }
+        var toOpen: [RowNode] = []
+        var toClose: [RowNode] = []
+        func visit(_ folder: RowNode, isListed: Bool) {
+            for child in folder.visibleChildren where child.isExpandable {
+                let isOpen = isMeantToBeOpen(child)
+                if !isOpen { toClose.append(child) }
+                else if isListed && !isItemExpanded(child) { toOpen.append(child) }
+                // Closed ones as well, for the closed ones inside them: the
+                // single pass opens those too, and they would come back open.
+                visit(child, isListed: isListed && isOpen)
+            }
+        }
+        visit(node, isListed: true)
+
+        withoutAnimation {
+            staging {
+                if toOpen.count > toClose.count {
+                    super.expandItem(node, expandChildren: true)
+                } else {
+                    for folder in toOpen { super.expandItem(folder, expandChildren: false) }
                 }
-                self.onNextTurn { [weak self] in
-                    guard let self, stamp == self.generation else { return }
-                    self.reopenDiscarded(node)
+                // Innermost first, while each is still in the list.
+                for folder in toClose.reversed() where isItemExpanded(folder) {
+                    super.collapseItem(folder, collapseChildren: false)
                 }
             }
         }
     }
 
-    /// Ends a folder's staging by giving it back its whole list.
-    private func restore(_ node: RowNode, to all: [RowNode]) {
-        staged.remove(ObjectIdentifier(node))
-        withoutAnimation {
-            node.visibleChildren = all
-            reloadItem(node, reloadChildren: true)
-        }
-    }
+    // MARK: Stages
 
-    /// Restores the open and shut folders inside a subtree that was discarded.
+    /// The animator, which is how AppKit documents animating an outline and the
+    /// only thing that actually animates one.
     ///
-    /// One bulk pass and then the handful the user had shut: opening them one
-    /// at a time costs several times as much, and everything under a folder
-    /// starts open anyway.
-    private func reopenDiscarded(_ node: RowNode) {
-        guard let closed = discarded.removeValue(forKey: ObjectIdentifier(node))
-        else { return }
-        isStaging = true
-        withoutAnimation {
-            super.expandItem(node, expandChildren: true)
-            for folder in closed { super.collapseItem(folder, collapseChildren: false) }
-        }
-        isStaging = false
-    }
+    /// Typed as the superclass on purpose. What `animator()` returns is a
+    /// stand-in rather than an instance of this class, and called as one Swift
+    /// would go straight to the overrides above and read properties it lacks.
+    private var animated: NSOutlineView { animator() }
 
-    /// Rows an open folder currently contributes, counted no further than `cap`
-    /// so the cost does not depend on how large the folder is.
-    private func rowsUnder(_ node: RowNode, cap: Int) -> Int {
-        var total = 0
-        for child in node.visibleChildren {
-            if total >= cap { break }
-            total += 1
-            if isItemExpanded(child) { total += rowsUnder(child, cap: cap - total) }
-        }
-        return total
+    private func staging(_ changes: () -> Void) {
+        let wasStaging = isStaging
+        isStaging = true
+        changes()
+        isStaging = wasStaging
     }
 
     private func withoutAnimation(_ changes: () -> Void) {
@@ -673,14 +751,22 @@ private final class ResultsOutline: NSOutlineView {
         NSAnimationContext.endGrouping()
     }
 
-    private func onNextTurn(_ work: @escaping @MainActor () -> Void) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
-    }
-
-    private func afterAnimating(_ work: @escaping @MainActor () -> Void) {
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + NSAnimationContext.current.duration + 0.1
-        ) { MainActor.assumeIsolated { work() } }
+    /// Runs `work` on the next turn of the run loop, or once a folder has
+    /// finished opening or closing — unless the rows have been replaced by then.
+    private func nextStage(
+        afterAnimating: Bool = false, _ work: @escaping @MainActor () -> Void
+    ) {
+        let stamp = generation
+        let delay = afterAnimating ? NSAnimationContext.current.duration + 0.1 : 0
+        let stage = { @MainActor [weak self] in
+            guard let self, stamp == generation, isUpToDate() else { return }
+            work()
+        }
+        if delay == 0 {
+            DispatchQueue.main.async(execute: stage)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: stage)
+        }
     }
 }
 

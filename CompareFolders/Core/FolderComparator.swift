@@ -7,18 +7,6 @@
 
 import Foundation
 
-/// A matched pair of files whose bytes still need to be compared.
-///
-/// The structural walk only records these; the reads themselves happen
-/// afterwards and in parallel, so that one slow file cannot stall the walk.
-struct PendingContentCheck: Sendable {
-    let rowIndex: Int
-    let leftPath: String
-    let rightPath: String
-    let leftAttributes: FileAttributes
-    let rightAttributes: FileAttributes
-}
-
 /// Lines two scanned trees up against each other.
 enum FolderComparator {
 
@@ -26,14 +14,18 @@ enum FolderComparator {
     ///
     /// Both trees are sorted by `FilenameOrder`, so a single ordered merge is
     /// enough to pair items up — no lookups, no hashing, one pass.
+    ///
+    /// - Returns: The rows, and the positions among them of the matched files
+    ///   whose bytes are still to be compared. Those reads happen afterwards
+    ///   and in parallel, so that one slow file cannot stall the walk.
     static func compare(
         left: DirectoryTree,
         right: DirectoryTree,
         options: ComparisonOptions,
         cancellation: CancellationFlag
-    ) -> (rows: [ComparisonRow], pending: [PendingContentCheck]) {
+    ) -> (rows: [ComparisonRow], pending: [Int32]) {
         var rows: [ComparisonRow] = []
-        var pending: [PendingContentCheck] = []
+        var pending: [Int32] = []
         let wantsContent = options.contains(.fileContent)
 
         /// Appends a row and returns its position, which is also its `id`.
@@ -79,7 +71,7 @@ enum FolderComparator {
             isLeft: Bool, parent: Int32
         ) {
             let node = tree[index]
-            let path = prefix.isEmpty ? node.name : prefix + "/" + node.name
+            let path = Self.path(prefix, node.name)
             _ = emit(
                 name: node.name,
                 flags: isLeft ? .removed : .added,
@@ -100,6 +92,8 @@ enum FolderComparator {
             var r: Int
             let leftPrefix: String
             let rightPrefix: String
+            /// Whether the two prefixes are spelled alike to the byte.
+            let samePrefix: Bool
             let parent: Int32
         }
 
@@ -115,14 +109,15 @@ enum FolderComparator {
 
         func descend(
             leftIndex: Int32, rightIndex: Int32,
-            leftPrefix: String, rightPrefix: String, parent: Int32
+            leftPrefix: String, rightPrefix: String, samePrefix: Bool, parent: Int32
         ) {
             let leftChildren = left.children(of: leftIndex)
             let rightChildren = right.children(of: rightIndex)
             levels.append(Level(
                 leftChildren: leftChildren, rightChildren: rightChildren,
                 l: leftChildren.startIndex, r: rightChildren.startIndex,
-                leftPrefix: leftPrefix, rightPrefix: rightPrefix, parent: parent))
+                leftPrefix: leftPrefix, rightPrefix: rightPrefix,
+                samePrefix: samePrefix, parent: parent))
         }
 
         /// Advances the innermost level by one item, or pops it when it is done.
@@ -172,7 +167,7 @@ enum FolderComparator {
                 // level, and this one must resume past it afterwards.
                 levels[top].l += 1
                 levels[top].r += 1
-                pair(leftChild, rightChild, level.leftPrefix, level.rightPrefix, level.parent)
+                pair(leftChild, rightChild, in: level)
             case .orderedAscending:
                 levels[top].l += 1
                 emitOneSided(left, leftChild, prefix: level.leftPrefix,
@@ -200,16 +195,20 @@ enum FolderComparator {
         }
 
         /// Handles two items that matched by name.
-        func pair(
-            _ leftIndex: Int32, _ rightIndex: Int32,
-            _ leftPrefix: String, _ rightPrefix: String, _ parent: Int32
-        ) {
+        func pair(_ leftIndex: Int32, _ rightIndex: Int32, in level: Level) {
             let leftNode = left[leftIndex]
             let rightNode = right[rightIndex]
-            let leftPath = leftPrefix.isEmpty
-                ? leftNode.name : leftPrefix + "/" + leftNode.name
-            let rightPath = rightPrefix.isEmpty
-                ? rightNode.name : rightPrefix + "/" + rightNode.name
+            let parent = level.parent
+            // Nearly every item has one path on both sides, and then the row
+            // holds one string twice over rather than two equal ones: paths are
+            // most of what a finished comparison keeps in memory. Compared as
+            // bytes, because `==` calls two spellings of an accent equal and
+            // each side has to keep its own.
+            let leftPath = Self.path(level.leftPrefix, leftNode.name)
+            let samePath = level.samePrefix
+                && leftNode.name.utf8.elementsEqual(rightNode.name.utf8)
+            let rightPath = samePath
+                ? leftPath : Self.path(level.rightPrefix, rightNode.name)
 
             guard leftNode.kind == rightNode.kind else {
                 // Same name, different sort of object entirely.
@@ -235,15 +234,10 @@ enum FolderComparator {
             if leftNode.kind.isDirectory {
                 descend(
                     leftIndex: leftIndex, rightIndex: rightIndex,
-                    leftPrefix: leftPath, rightPrefix: rightPath,
+                    leftPrefix: leftPath, rightPrefix: rightPath, samePrefix: samePath,
                     parent: Int32(rowIndex))
             } else if wantsContent {
-                pending.append(PendingContentCheck(
-                    rowIndex: rowIndex,
-                    leftPath: left.rootPath + "/" + leftPath,
-                    rightPath: right.rootPath + "/" + rightPath,
-                    leftAttributes: leftNode.attributes,
-                    rightAttributes: rightNode.attributes))
+                pending.append(Int32(rowIndex))
             }
         }
 
@@ -252,13 +246,27 @@ enum FolderComparator {
         // permissions is noise, not a finding.
         descend(
             leftIndex: DirectoryTree.rootIndex, rightIndex: DirectoryTree.rootIndex,
-            leftPrefix: "", rightPrefix: "", parent: -1)
+            leftPrefix: "", rightPrefix: "", samePrefix: true, parent: -1)
         while !levels.isEmpty {
             if cancellation.isCanceled { break }
             step()
         }
 
         return (rows, pending)
+    }
+
+    /// `name` inside the folder at `prefix`, in a string with no room to spare.
+    ///
+    /// Joining with `+` grows the string as it goes and keeps the slack, which
+    /// over a hundred thousand paths is megabytes of nothing.
+    private static func path(_ prefix: String, _ name: String) -> String {
+        guard !prefix.isEmpty else { return name }
+        var path = ""
+        path.reserveCapacity(prefix.utf8.count + 1 + name.utf8.count)
+        path += prefix
+        path += "/"
+        path += name
+        return path
     }
 
     // MARK: - Attributes

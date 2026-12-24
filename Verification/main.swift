@@ -81,9 +81,9 @@ extension ComparisonFilter {
 func flatTree(_ names: [String]) -> DirectoryTree {
     func node(_ name: String, _ kind: FileKind, parent: Int32) -> ScanNode {
         ScanNode(name: name, attributes: FileAttributes(
-            kind: kind, permissions: 0o644, userID: 501, groupID: 20,
             creationDate: Timestamp(seconds: 1), modificationDate: Timestamp(seconds: 1),
-            dataSize: 0, resourceSize: 0), parent: parent, childrenStart: 0, childrenCount: 0)
+            dataSize: 0, resourceSize: 0, userID: 501, groupID: 20,
+            permissions: 0o644, kind: kind), parent: parent, childrenStart: 0, childrenCount: 0)
     }
     let sorted = names.sorted { FilenameOrder.sortingCompare($0, $1) == .orderedAscending }
     var root = node("root", .directory, parent: -1)
@@ -619,6 +619,23 @@ let nested = await run(contents: false, left: "nestL", right: "nestR")
 expect(nested.rows.map(\.depth) == [0, 1, 2] && nested.rows.allSatisfy(\.isHidden),
        "everything inside a dot-directory is hidden, and one level deeper than its folder")
 
+// MARK: - Each side's own spelling
+
+// A path both sides share is stored once. It may only be shared when it is the
+// same to the byte: `==` calls these spellings equal, but opening or revealing
+// the item has to use the name its own folder holds.
+section("Each side's own spelling")
+
+let composed = "caf\u{E9}.txt", decomposed = "cafe\u{301}.txt"
+let spelled = match([composed, "ReadMe", "same"], [decomposed, "README", "same"])
+expect(spelled.count == 3, "three items differing only in spelling must pair up")
+expect(spelled.contains {
+        Array(($0.leftPath ?? "").utf8) == Array(composed.utf8)
+            && Array(($0.rightPath ?? "").utf8) == Array(decomposed.utf8) },
+       "a composed and a decomposed name must each be kept as spelled")
+expect(spelled.contains { $0.leftPath == "ReadMe" && $0.rightPath == "README" },
+       "names differing in case must each be kept as spelled")
+
 // MARK: - Unrecorded creation dates
 
 // A volume that keeps no birth times answers with the epoch for everything on
@@ -628,10 +645,10 @@ section("Unrecorded creation dates")
 
 @MainActor func attributes(created: Int64, modified: Int64 = 1_000) -> FileAttributes {
     FileAttributes(
-        kind: .file, permissions: 0o644, userID: 501, groupID: 20,
         creationDate: Timestamp(seconds: created),
         modificationDate: Timestamp(seconds: modified),
-        dataSize: 10, resourceSize: 0)
+        dataSize: 10, resourceSize: 0, userID: 501, groupID: 20,
+        permissions: 0o644, kind: .file)
 }
 
 expect(!FolderComparator.attributeFlags(

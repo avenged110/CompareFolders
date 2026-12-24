@@ -252,15 +252,15 @@ final class BulkDirectoryReader {
         entries.append(ScanNode(
             name: name,
             attributes: FileAttributes(
-                kind: kind,
-                permissions: UInt16(truncatingIfNeeded: mode) & FileAttributes.allPermissions,
-                userID: userID,
-                groupID: groupID,
                 creationDate: Timestamp(creation),
                 modificationDate: Timestamp(modification),
                 dataSize: UInt64(max(dataSize, 0)),
                 // Only a regular file has either of these to answer for.
                 resourceSize: kind.isFile ? UInt64(max(resourceSize, 0)) : 0,
+                userID: userID,
+                groupID: groupID,
+                permissions: UInt16(truncatingIfNeeded: mode) & FileAttributes.allPermissions,
+                kind: kind,
                 isAlias: kind.isFile && isAlias),
             parent: parent,
             childrenStart: 0,

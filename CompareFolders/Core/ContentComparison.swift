@@ -330,6 +330,10 @@ enum ContentComparison {
     /// unforeseen can make it grow without bound.
     private static let buffers = BufferPool(byteCount: bufferSize)
 
+    /// Gives back the buffers, once a comparison has no more files to read.
+    /// Another tab's comparison still going keeps the ones it is using.
+    static func releaseBuffers() { buffers.drain() }
+
     private final class BufferPool: @unchecked Sendable {
         private let byteCount: Int
         private let lock = NSLock()
@@ -354,6 +358,13 @@ enum ContentComparison {
             let reused = free.popLast()
             lock.unlock()
             return reused ?? ReadBuffer(byteCount: byteCount)
+        }
+
+        /// Frees every buffer nobody is using.
+        func drain() {
+            lock.lock()
+            free.removeAll()
+            lock.unlock()
         }
 
         /// A buffer past the cap is simply dropped, which frees it.

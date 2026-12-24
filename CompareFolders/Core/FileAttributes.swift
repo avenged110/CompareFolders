@@ -64,12 +64,10 @@ struct Timestamp: Sendable, Hashable {
 ///
 /// This is a plain value type with no references, which is what lets the whole
 /// scan cross concurrency domains for free under Swift 6's strict checking.
+///
+/// Declared widest first, which leaves no padding between the fields: every
+/// row of a comparison holds two of these.
 struct FileAttributes: Sendable, Hashable {
-    var kind: FileKind
-    /// POSIX permission bits only (`ALLPERMS`), with the format bits masked off.
-    var permissions: UInt16
-    var userID: UInt32
-    var groupID: UInt32
     var creationDate: Timestamp
     var modificationDate: Timestamp
     /// Size of the data fork. For symbolic links this is the length of the
@@ -84,6 +82,11 @@ struct FileAttributes: Sendable, Hashable {
     var dataSize: UInt64
     /// Size of the (essentially vestigial, but still occasionally present) resource fork.
     var resourceSize: UInt64
+    var userID: UInt32
+    var groupID: UInt32
+    /// POSIX permission bits only (`ALLPERMS`), with the format bits masked off.
+    var permissions: UInt16
+    var kind: FileKind
     /// True for a Finder alias — a regular file whose whole content is a
     /// pointer to another item. Presentation only: the engine compares an
     /// alias exactly as it compares any other file.

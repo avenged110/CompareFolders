@@ -287,6 +287,13 @@ final class ComparisonSession {
         progress = nil
     }
 
+    /// Lets go of everything, for when the tab is closed: a comparison still
+    /// running, the results, and the access to both folders.
+    func close() {
+        leftURL = nil
+        rightURL = nil
+    }
+
     // MARK: - Transitions
 
     /// - Parameter run: The comparison this is the ending of. A run that has
@@ -303,6 +310,7 @@ final class ComparisonSession {
         progress = nil
         hasResults = true
         applyFilter()
+        returnFreedMemory()
     }
 
     private func stopped(from run: Int) {
@@ -338,6 +346,19 @@ final class ComparisonSession {
         summary = ComparisonSummary()
         selectedRowIDs = []
         revision &+= 1
+        returnFreedMemory()
+    }
+
+    /// Hands memory that has been freed back to the system.
+    ///
+    /// Two scanned trees or a whole set of results have just been let go of, a
+    /// hundred thousand small pieces at a time. The allocator keeps such pages
+    /// for reuse, so the app would go on being charged for them. Done a moment
+    /// later, when the last of them really are free, and off the main thread.
+    private func returnFreedMemory() {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     private func applyFilter(recountingSummary: Bool = true) {

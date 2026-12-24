@@ -371,14 +371,14 @@ enum DirectoryScanner {
             : (resourceSize: UInt64(0), isAlias: false)
 
         return .found(FileAttributes(
-            kind: kind,
-            permissions: UInt16(info.st_mode) & FileAttributes.allPermissions,
-            userID: info.st_uid,
-            groupID: info.st_gid,
             creationDate: Timestamp(info.st_birthtimespec),
             modificationDate: Timestamp(info.st_mtimespec),
             dataSize: kind.isDirectory ? 0 : UInt64(max(info.st_size, 0)),
             resourceSize: fileInfo.resourceSize,
+            userID: info.st_uid,
+            groupID: info.st_gid,
+            permissions: UInt16(info.st_mode) & FileAttributes.allPermissions,
+            kind: kind,
             isAlias: fileInfo.isAlias))
     }
 
