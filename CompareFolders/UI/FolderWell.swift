@@ -29,7 +29,12 @@ struct FolderWell: View {
     /// Fixed so the bar does not change height when a folder is chosen, when a
     /// long name truncates, or when a side is still empty.
     private static let height: CGFloat = 58
-    private static let cornerRadius: CGFloat = 6
+
+    /// An even outline at full strength, and no shadow. The standard edge is too
+    /// faint here: in Dark Mode the well is barely darker than the bar it sits
+    /// on, and without an outline there is nothing to see it by.
+    private static let edge = FieldEdgeStyle(
+        borderOpacity: 1, borderFadeStart: 1, shadowOpacity: 0)
 
     var body: some View {
         HStack(spacing: 10) {
@@ -61,34 +66,30 @@ struct FolderWell: View {
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
         .frame(height: Self.height)
-        .background(background)
-        .help(path ?? "Choose a folder to compare")
-        .dropDestination(for: URL.self) { urls, _ in accept(urls) }
-            isTargeted: { isTargeted = $0 }
+        .background(FileDropView(
+            isTargeted: $isTargeted, accepts: \.isDirectoryOnDisk, onDrop: accept))
+        // Filled with the same color the column headings used to be drawn in —
+        // the one semantic color that reads as *darker than the list* in both
+        // appearances. `windowBackgroundColor` is darker than the white rows in
+        // Light Mode but lighter than them in Dark; `underPageBackgroundColor`
+        // is the other way round. `gridColor` — the content-area rule color, so
+        // a member of the table's own family rather than the window chrome's —
+        // sits just below the row background in each: 0.90 against white, and
+        // 0.10 against 0.12. That is what makes the wells read as the surface
+        // the list belongs to rather than as two controls floating on the bar.
+        .fieldEdgeChrome(Self.edge, fill: Color(nsColor: .gridColor))
+        .overlay {
+            if isTargeted {
+                Self.edge.shape
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .toolTip(path ?? "Choose a folder to compare")
     }
 
     private var url: URL? {
         side == .left ? session.leftURL : session.rightURL
-    }
-
-    /// The same color the column headings used to be drawn in — the one
-    /// semantic color that reads as *darker than the list* in both
-    /// appearances. `windowBackgroundColor` is darker than the white rows in
-    /// Light Mode but lighter than them in Dark; `underPageBackgroundColor` is
-    /// the other way round. `gridColor` — the content-area rule color, so a
-    /// member of the table's own family rather than the window chrome's — sits
-    /// just below the row background in each: 0.90 against white, and 0.10
-    /// against 0.12. The band it used to fill is gone; the wells now carry it,
-    /// which is what makes them read as the surface the list belongs to rather
-    /// than as two controls floating on the bar.
-    private var background: some View {
-        RoundedRectangle(cornerRadius: Self.cornerRadius)
-            .fill(Color(nsColor: .gridColor))
-            .overlay(
-                RoundedRectangle(cornerRadius: Self.cornerRadius)
-                    .strokeBorder(
-                        isTargeted ? Color.accentColor : Color(nsColor: .separatorColor),
-                        lineWidth: isTargeted ? 2 : 1))
     }
 
     /// The folder's name, and the volume it is on.
@@ -160,10 +161,11 @@ struct FolderWell: View {
         url == nil ? nil : session.volumeName(side)
     }
 
-    private func accept(_ urls: [URL]) -> Bool {
-        guard let dropped = urls.first(where: \.isDirectoryOnDisk) else { return false }
+    /// Takes the first of the folders dropped; anything else is refused before
+    /// it gets here, while it is still being dragged.
+    private func accept(_ folders: [URL]) {
+        guard let dropped = folders.first else { return }
         if side == .left { session.leftURL = dropped } else { session.rightURL = dropped }
-        return true
     }
 }
 

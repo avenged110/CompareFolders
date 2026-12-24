@@ -281,14 +281,15 @@ struct ResultsOutlineView: NSViewRepresentable {
             // can also be aimed at a row by right-clicking it without
             // selecting it first. The plural follows the rows this menu will
             // actually act on, which is not always the selection.
-            menu.addItem(withTitle: RevealInFinder.menuTitle(.left, count: rows.count),
-                         action: #selector(revealLeft), keyEquivalent: "")
-            menu.addItem(withTitle: RevealInFinder.menuTitle(.right, count: rows.count),
-                         action: #selector(revealRight), keyEquivalent: "")
+            for side in [FolderSide.left, .right] {
+                menu.addItem(ActionMenuItem(
+                    RevealInFinder.menuTitle(side, count: rows.count)
+                ) { [weak self] in self?.reveal(rows, on: side) })
+            }
             menu.addItem(.separator())
-            menu.addItem(withTitle: CopyPaths.menuTitle(count: rows.count),
-                         action: #selector(copyPaths), keyEquivalent: "")
-            for item in menu.items { item.target = self }
+            menu.addItem(ActionMenuItem(CopyPaths.menuTitle(count: rows.count)) {
+                CopyPaths.copy(rows)
+            })
         }
 
         /// The rows a command applies to: the selection when the click landed
@@ -329,22 +330,15 @@ struct ResultsOutlineView: NSViewRepresentable {
             let side: FolderSide = clickedRight
                 ? (row.exists(on: .right) ? .right : .left)
                 : (row.exists(on: .left) ? .left : .right)
-            reveal(on: side)
+            reveal(targetRows, on: side)
         }
 
-        @objc private func revealLeft() { reveal(on: .left) }
-        @objc private func revealRight() { reveal(on: .right) }
-
-        private func reveal(on side: FolderSide) {
+        private func reveal(_ rows: [ComparisonRow], on side: FolderSide) {
             RevealInFinder.reveal(
-                targetRows,
+                rows,
                 on: side,
                 in: session.results,
                 from: unsafe outlineView?.window)
-        }
-
-        @objc private func copyPaths() {
-            CopyPaths.copy(targetRows)
         }
     }
 }
@@ -850,26 +844,14 @@ private final class ComparisonCellView: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
-    /// Every glyph the list has drawn so far, at the one size it draws them.
-    ///
-    /// There are a few dozen distinct symbols in the whole table, and a
-    /// scrolling list asks for one on every cell it recycles. Looking each up
-    /// once and handing back the same image thereafter keeps the symbol
-    /// lookup off the scrolling path entirely.
-    private static var glyphs: [String: NSImage] = [:]
-
     /// A fixed point size for every glyph, so a run of files does not visibly
     /// change weight from row to row. The image well itself is a fixed width,
     /// and the glyph is centered in it, so the name beside it never moves.
-    private static let glyphConfiguration = NSImage.SymbolConfiguration(
-        pointSize: 13, weight: .regular)
-
+    ///
+    /// From the shared cache: a scrolling list asks for one of a few dozen
+    /// symbols on every cell it recycles, and none is looked up twice.
     private static func glyph(named name: String) -> NSImage? {
-        if let cached = glyphs[name] { return cached }
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(glyphConfiguration)
-        if let image { glyphs[name] = image }
-        return image
+        SymbolCache.shared.image(named: name, pointSize: 13, weight: .regular)
     }
 
     func configure(with row: ComparisonRow, on side: FolderSide, extraIndent: CGFloat) {

@@ -61,14 +61,12 @@ struct ContentView: View {
                     title: "Comparing…",
                     message: describe(session.progress),
                     style: .compact)
-                    .background(.background)
             } else if let failure = session.failure {
                 Placeholder(
-                    emblem: .symbol("exclamationmark.triangle.fill"),
+                    glyph: "exclamationmark.triangle.fill",
                     title: "Comparison Failed",
                     message: failure,
                     style: .compact)
-                    .background(.background)
             } else if session.canCompare {
                 // Both folders are chosen and there is nothing on screen:
                 // either they have not been compared yet, or a comparison was
@@ -76,20 +74,19 @@ struct ContentView: View {
                 // user to choose folders in that state names the one thing
                 // they have already done.
                 Placeholder(
-                    emblem: .symbol("folder.fill.badge.gearshape"),
+                    glyph: "folder.fill.badge.gearshape",
                     title: "Ready to Compare",
                     message: "Click Compare to compare the two folders.",
                     style: .compact)
-                    .background(.background)
             } else {
                 Placeholder(
-                    emblem: .symbol("folder.fill.badge.questionmark"),
+                    glyph: "folder.fill.badge.questionmark",
                     title: "Choose Folders",
                     message: "Select a folder on each side, then click Compare.",
                     style: .compact)
-                    .background(.background)
             }
         }
+        .background(.background)
         // The shadows the chrome above and below casts onto the list, results
         // or placeholder alike. Overlays rather than shadows on the bars
         // themselves: a real shadow would be drawn *behind* each bar's opaque
@@ -116,9 +113,9 @@ struct ContentView: View {
         let total = session.summary.total
         let blocked = session.isBlocked
         Placeholder(
-            emblem: .symbol(blocked
-                            ? "exclamationmark.triangle.fill"
-                            : "line.3.horizontal.decrease.circle.fill"),
+            glyph: blocked
+                ? "exclamationmark.triangle.fill"
+                : "line.3.horizontal.decrease.circle.fill",
             title: blocked
                 ? "Nothing to Compare"
                 : (total == 0 ? "Both Folders Empty" : "All Results Filtered Out"),
@@ -127,8 +124,7 @@ struct ContentView: View {
                 : (total == 0
                    ? nil
                    : "\(total.formatted()) items were compared."),
-                    style: .compact)
-                    .background(.background)
+            style: .compact)
     }
 
     /// What the progress readout says while a comparison runs.

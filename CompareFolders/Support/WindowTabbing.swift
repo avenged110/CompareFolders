@@ -26,14 +26,18 @@ private struct WindowIdentity: NSViewRepresentable {
     let tabTitle: String
     let onClose: @MainActor () -> Void
 
-    func makeNSView(context: Context) -> IdentityView {
-        IdentityView(frame: .zero)
+    func makeCoordinator() -> Identity { Identity() }
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let probe = WindowProbeView()
+        probe.onChange = { [identity = context.coordinator] in identity.move(to: $0) }
+        return probe
     }
 
-    func updateNSView(_ view: IdentityView, context: Context) {
-        view.desiredTitle = tabTitle
-        view.onClose = onClose
-        view.scheduleApply()
+    func updateNSView(_ probe: WindowProbeView, context: Context) {
+        context.coordinator.desiredTitle = tabTitle
+        context.coordinator.onClose = onClose
+        context.coordinator.scheduleApply()
     }
 
     /// Carries the name to the window, and remembers what it last carried.
@@ -44,30 +48,29 @@ private struct WindowIdentity: NSViewRepresentable {
     /// many times a second is pure waste — and `changeWindowsItem` rebuilds a
     /// menu each time — so the work is coalesced onto one turn of the run loop
     /// and then skipped entirely unless the name has actually changed.
-    final class IdentityView: NSView {
+    @MainActor
+    final class Identity: NSObject {
         var desiredTitle = ""
         var onClose: @MainActor () -> Void = {}
+        private weak var window: NSWindow?
         private var appliedTitle: String?
-        /// The window `appliedTitle` was applied to. A view that has moved to
-        /// a different window has told that window nothing, however familiar
-        /// the name it is carrying looks.
-        private weak var appliedWindow: NSWindow?
         private var isScheduled = false
 
         /// The window arrives after the first update pass, and nothing
         /// guarantees another one follows it — so the name is applied from
         /// here as well, which is exactly the moment there is a window to
-        /// apply it to.
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            scheduleApply()
+        /// apply it to. A new window has been told nothing, however familiar
+        /// the name.
+        func move(to newWindow: NSWindow?) {
             NotificationCenter.default.removeObserver(
                 self, name: NSWindow.willCloseNotification, object: nil)
-            if let window = unsafe window {
-                NotificationCenter.default.addObserver(
-                    self, selector: #selector(windowWillClose),
-                    name: NSWindow.willCloseNotification, object: window)
-            }
+            window = newWindow
+            appliedTitle = nil
+            guard let newWindow else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowWillClose),
+                name: NSWindow.willCloseNotification, object: newWindow)
+            scheduleApply()
         }
 
         @objc private func windowWillClose(_ notification: Notification) { onClose() }
@@ -85,15 +88,12 @@ private struct WindowIdentity: NSViewRepresentable {
         }
 
         private func apply() {
-            // `NSView.window` is `unowned(unsafe)`; the window owns this
-            // view for as long as the view is in it, which is when this runs.
-            guard let window = unsafe window else { return }
+            guard let window else { return }
             if window.tabbingIdentifier != AppDelegate.tabbingIdentifier {
                 window.tabbingIdentifier = AppDelegate.tabbingIdentifier
             }
-            guard appliedTitle != desiredTitle || appliedWindow !== window else { return }
+            guard appliedTitle != desiredTitle else { return }
             appliedTitle = desiredTitle
-            appliedWindow = window
             window.tab.title = desiredTitle
             NSApp.changeWindowsItem(window, title: desiredTitle, filename: false)
         }
