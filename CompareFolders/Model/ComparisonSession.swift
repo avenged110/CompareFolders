@@ -135,6 +135,12 @@ final class ComparisonSession {
     /// True once a comparison has finished and its results are current.
     private(set) var hasResults = false
 
+    /// True when a comparison finished with nothing in it because something
+    /// could not be read, which must not be presented as two matching folders.
+    var isBlocked: Bool {
+        hasResults && summary.total == 0 && !results.diagnostics.isEmpty
+    }
+
     private var task: Task<Void, Never>?
     /// Identifies the current run, so a progress report from a comparison that
     /// has since been canceled or superseded cannot write over the new one's.
@@ -159,6 +165,8 @@ final class ComparisonSession {
         Task { @MainActor in
             defer { isChoosingFolder = false }
             let configuration = OpenPanelConfiguration(
+                canChooseFiles: false,
+                canChooseDirectories: true,
                 message: side == .left
                     ? "Select a folder for the left column."
                     : "Select a folder for the right column.",
@@ -240,6 +248,9 @@ final class ComparisonSession {
         // straggler from a scanning thread means nothing but a readout that
         // jumps backwards to a phase the comparison has left.
         case (.scanning, .matching), (.scanning, .readingContents):
+            return
+        // Several scanning threads report too, and so can overtake each other.
+        case (.scanning(let items), .scanning(let shown)) where items < shown:
             return
         // The content phase reads several files at once, so its reports are
         // raised on different threads and can arrive out of order. Either
@@ -366,7 +377,6 @@ struct ComparisonSummary: Equatable, Sendable {
     var differences = DifferenceCounts()
 
     var total: Int { identical + modified + added + removed }
-    var differingItems: Int { modified + added + removed }
 
     init() {}
 

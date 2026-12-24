@@ -123,13 +123,12 @@ enum StorageMedium: Sendable {
     /// waiting.
     ///
     /// Sixteen rather than more, for a reason that is not about the share: a
-    /// pair now reads its two sides at the same time, so each pair in flight
-    /// occupies two threads, and Dispatch's worker pool tops out at 64. Every
-    /// parent thread blocks waiting for its partner, so a width that let the
-    /// parents fill the pool would leave no thread able to run a partner and
-    /// the phase would stop dead. Sixteen pairs is 32 threads — half the pool,
-    /// with the whole other half spare — and 4 MB of requests outstanding,
-    /// which is already far more than an ordinary link can hold in flight.
+    /// pair reads its two sides at the same time, so each pair in flight can
+    /// occupy two threads, and Dispatch's worker pool — which every tab shares
+    /// — tops out at 64. Past that a pair reads its sides in turn, which is
+    /// slower but never stuck (see `ContentComparison.PartnerRead`). Sixteen
+    /// pairs is 32 threads and 4 MB of requests outstanding, which is already
+    /// far more than an ordinary link can hold in flight.
     var contentWidth: Int {
         switch self {
         case .rotational: 2

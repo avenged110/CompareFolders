@@ -37,8 +37,15 @@ struct ComparisonRow: Identifiable, Sendable {
     var displayPath: String { leftPath ?? rightPath ?? "" }
 
     var isIdentical: Bool { flags.isIdentical }
-    var existsOnLeft: Bool { leftPath != nil }
-    var existsOnRight: Bool { rightPath != nil }
+
+    /// The item's path on one side, or `nil` if it is not there.
+    func path(on side: FolderSide) -> String? { side == .left ? leftPath : rightPath }
+
+    func attributes(on side: FolderSide) -> FileAttributes? {
+        side == .left ? leftAttributes : rightAttributes
+    }
+
+    func exists(on side: FolderSide) -> Bool { path(on: side) != nil }
 
     /// The row this one sits inside, or `-1` for a top-level item.
     ///
@@ -79,11 +86,7 @@ struct ComparisonResults: Sendable {
         diagnostics.contains { $0.code == EPERM || $0.code == EACCES }
     }
 
-    func absoluteLeftPath(of row: ComparisonRow) -> String? {
-        row.leftPath.map { leftRoot + "/" + $0 }
-    }
-
-    func absoluteRightPath(of row: ComparisonRow) -> String? {
-        row.rightPath.map { rightRoot + "/" + $0 }
+    func absolutePath(of row: ComparisonRow, on side: FolderSide) -> String? {
+        row.path(on: side).map { (side == .left ? leftRoot : rightRoot) + "/" + $0 }
     }
 }

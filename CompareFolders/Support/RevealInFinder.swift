@@ -84,10 +84,12 @@ enum RevealInFinder {
         from window: NSWindow?
     ) {
         let urls = rows.compactMap { row -> URL? in
-            let path = side == .left
-                ? results.absoluteLeftPath(of: row)
-                : results.absoluteRightPath(of: row)
-            return path.map { URL(filePath: $0) }
+            guard let path = results.absolutePath(of: row, on: side) else { return nil }
+            // Said rather than left to be found out: without the hint, making
+            // each URL asks the file system whether it is a folder, on the
+            // main thread, for every row of the selection.
+            let isFolder = row.attributes(on: side)?.kind.isDirectory == true
+            return URL(filePath: path, directoryHint: isFolder ? .isDirectory : .notDirectory)
         }
         guard !urls.isEmpty else { return }
 

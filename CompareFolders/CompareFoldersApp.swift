@@ -27,8 +27,9 @@ struct CompareFoldersApp: App {
         }
         .defaultSize(width: 1180, height: 760)
         .commands {
-            // "About Compare Folders" with the ⌘? the stock item lacks.
-            AppInfoCommands(appName: "Compare Folders")
+            // "About Compare Folders" with the ⌘? the stock item lacks, and
+            // its credits read without WebKit, which can hang a cold launch.
+            AppInfoCommands(appName: "Compare Folders") { AboutPanel.show() }
             CommandGroup(replacing: .newItem) {
                 FileCommands(openWindow: openWindow, delegate: delegate)
             }
@@ -49,8 +50,8 @@ struct CompareFoldersApp: App {
                 ViewCommands()
             }
             // The app has nothing to put in a Help menu. Emptying the group
-            // clears it, and `AppDelegate.removeHelpMenu()` takes out any
-            // title left behind. Removing the scene's whole command set would
+            // clears it, and `HelpMenuRemover`, installed at launch, takes out
+            // the title left behind. Removing the scene's whole command set would
             // also have done it, but takes the application, Edit and Window
             // menus with it.
             EmptyCommandGroup(.help)
@@ -177,7 +178,7 @@ private struct FileCommands: View {
         // a second responder competing for the same keystroke.
         Button("Compare Folders") { session?.compare() }
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(session?.canCompare != true)
+            .disabled(session?.canCompare != true || session?.isRunning == true)
 
         Divider()
 

@@ -7,6 +7,7 @@
 
 import Darwin
 import Foundation
+import Synchronization
 import System
 
 /// Byte-exact comparison of two files.
@@ -167,20 +168,19 @@ enum ContentComparison {
             // the sum of the two devices' latencies instead of the greater of
             // them — which on two network shares is simply double the time,
             // for two reads that have nothing to do with each other.
-            let group = DispatchGroup()
-            readQueue.async(group: group) { partner.perform() }
+            partner.begin()
             let leftCount = readFully(leftFile, leftBuffer)
             // Taken here, not after the failure is noticed: `errno` is
-            // thread-local and `group.wait()` is itself a system call, so by
-            // the time both counts are in hand this thread's `errno` may
-            // already describe something else entirely.
+            // thread-local and finishing the partner may itself make system
+            // calls, so by the time both counts are in hand this thread's
+            // `errno` may already describe something else entirely.
             let leftError = leftCount < 0 ? errno : 0
-            group.wait()
+            partner.finish()
             let rightCount = partner.count
 
             if leftCount < 0 || rightCount < 0 {
-                // The right-hand side was read on another thread, and `errno`
-                // does not cross one — the partner records its own.
+                // The right-hand side may have been read on another thread,
+                // and `errno` does not cross one — the partner records its own.
                 diagnostics.append(Diagnostic(
                     path: leftCount < 0 ? left : right,
                     summary: "Could not read file",
@@ -195,6 +195,12 @@ enum ContentComparison {
 
             compared += UInt64(leftCount)
             onBytesCompared(UInt64(leftCount))
+
+            // `readFully` comes up short only at the end of the file, so a
+            // partly filled block was the last one on both sides. Most files
+            // are smaller than one block, and going round again for each would
+            // double the reads just to be told so.
+            if leftCount < leftBuffer.byteCount { return (true, compared) }
         }
     }
 
@@ -213,14 +219,26 @@ enum ContentComparison {
             && firstInfo.st_ino == secondInfo.st_ino
     }
 
-    /// The right-hand side of one block, read on a thread of its own.
+    /// The right-hand side of one block, read on a second thread if there is one.
+    ///
+    /// The read is *offered* to another thread, and whoever claims it first
+    /// does it: that thread, or the caller once its own side is in. The caller
+    /// therefore only ever waits for a read that is already under way, never
+    /// for one still queued. That matters because Dispatch's pool is shared by
+    /// every tab: with enough comparisons running, callers fill all of it, and
+    /// if each were waiting on a partner that had no thread left to run on,
+    /// every one of them would hang for good.
     ///
     /// A box rather than a captured variable because the buffer is not
     /// `Sendable`, and cannot cross into a `@Sendable` closure on its own. It is
-    /// safe here for a reason the compiler cannot see: only one thread touches
-    /// the box at a time — the partner writes `count` before the group
-    /// completes, and the caller reads it only after waiting on that group.
+    /// safe here for a reason the compiler cannot see: `isOffered` hands the
+    /// box to exactly one thread per block, and the caller reads the outcome
+    /// only after performing the read itself or being signaled. A closure that
+    /// runs late finds nothing on offer, or takes a later block's read, which
+    /// is just as good.
     private final class PartnerRead: @unchecked Sendable {
+        private let isOffered = Atomic<Bool>(false)
+        private let finished = DispatchSemaphore(value: 0)
         private let descriptor: Int32
         private let buffer: ReadBuffer
         private(set) var count = 0
@@ -233,7 +251,27 @@ enum ContentComparison {
             self.buffer = buffer
         }
 
-        func perform() {
+        /// Offers this block's read to another thread.
+        func begin() {
+            isOffered.store(true, ordering: .releasing)
+            readQueue.async {
+                guard self.claim() else { return }
+                self.perform()
+                self.finished.signal()
+            }
+        }
+
+        /// Returns once this block's read is done, doing it here if no other
+        /// thread has started it.
+        func finish() {
+            if claim() { perform() } else { finished.wait() }
+        }
+
+        private func claim() -> Bool {
+            isOffered.exchange(false, ordering: .acquiringAndReleasing)
+        }
+
+        private func perform() {
             count = readFully(descriptor, buffer)
             errorCode = count < 0 ? errno : 0
         }

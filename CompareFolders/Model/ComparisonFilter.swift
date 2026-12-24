@@ -99,8 +99,11 @@ struct ComparisonFilter: Equatable, Sendable, Codable {
     /// True when `row` should be shown.
     ///
     /// Expects a row that has already been through `effective(_:)`; every
-    /// caller here does that first.
-    func accepts(_ row: ComparisonRow) -> Bool {
+    /// caller does that first.
+    ///
+    /// - Parameter search: `PathSearch(searchText)`, made once per pass by the
+    ///   caller rather than once per row here.
+    func accepts(_ row: ComparisonRow, matching search: PathSearch) -> Bool {
         if hideIdentical && row.isIdentical { return false }
         if hideHidden && row.isHidden { return false }
 
@@ -111,27 +114,59 @@ struct ComparisonFilter: Equatable, Sendable, Codable {
         default: break
         }
 
-        if !searchText.isEmpty
-            && row.displayPath.range(of: searchText, options: .caseInsensitive) == nil {
-            return false
-        }
-        return true
+        return search.matches(row.displayPath)
+    }
+}
+
+/// A case-insensitive substring search, prepared once and run over every row.
+///
+/// `range(of:options:)` gives the same answers, but at over ten microseconds a
+/// path: a keystroke in the name field froze a large comparison for a second
+/// or more.
+/// Nearly every path is plain ASCII, where the search is a walk over bytes, so
+/// that case is done here and only the rest is handed to Foundation.
+struct PathSearch {
+    private let text: String
+    /// `text` in lower-case ASCII, or `nil` if it is not all plain ASCII.
+    private let needle: [UInt8]?
+
+    init(_ text: String) {
+        self.text = text
+        needle = text.utf8.allSatisfy(Self.isPlain)
+            ? text.utf8.map(FilenameOrder.lowercasedASCII) : nil
     }
 
-    /// Applies the filter to a flat result set, returning the rows that survive
-    /// it as the filter has them.
-    ///
-    /// The app itself filters the `RowNode` tree instead — see the overload in
-    /// `RowNode.swift`, which has to keep a rejected folder whose children
-    /// survive. This one is the same rules without the hierarchy, and is what
-    /// the engine's verification harness checks them through.
-    func apply(to rows: [ComparisonRow]) -> [ComparisonRow] {
-        guard !isInactive else { return rows }
-        return rows.compactMap { row in
-            let row = effective(row)
-            return accepts(row) ? row : nil
+    func matches(_ path: String) -> Bool {
+        if text.isEmpty { return true }
+        if let needle,
+           let found = unsafe path.utf8.withContiguousStorageIfAvailable({
+               unsafe Self.find(needle, in: $0)
+           }), let found {
+            return found
         }
+        return path.range(of: text, options: .caseInsensitive) != nil
     }
+
+    /// Whether `needle` is in `path`, or `nil` if `path` is not plain ASCII and
+    /// has to be searched as text.
+    private static func find(_ needle: [UInt8], in path: UnsafeBufferPointer<UInt8>) -> Bool? {
+        guard unsafe path.allSatisfy(isPlain) else { return nil }
+        let count = path.count
+        guard count >= needle.count else { return false }
+        for start in 0 ... (count - needle.count) {
+            var matched = 0
+            while matched < needle.count,
+                  unsafe FilenameOrder.lowercasedASCII(path[start + matched]) == needle[matched] {
+                matched += 1
+            }
+            if matched == needle.count { return true }
+        }
+        return false
+    }
+
+    /// ASCII, less the carriage return, which text search treats as one
+    /// character with a line feed after it.
+    private static func isPlain(_ byte: UInt8) -> Bool { byte < 0x80 && byte != 0x0D }
 }
 
 /// Whether the filter menu's switches outlive the app, and where they are kept.

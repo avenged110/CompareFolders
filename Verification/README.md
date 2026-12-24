@@ -23,7 +23,10 @@ It exits non-zero if any check fails.
 - Symbolic link targets
 - Empty files, hidden files, deeply nested files
 - Case-insensitive and Unicode-normalization-insensitive name matching
+- Accented, kana and Turkish names pairing up whatever order each side lists them in
+- Two spellings of one name in a folder, as a case-sensitive volume allows
+- Many byte-for-byte comparisons at once, which must not exhaust the shared thread pool
 - Natural (numeric) filename ordering
 - A regression test for the merge walk: with left `[a, y, z]` and right `[a, b]`,
   the original Objective-C implementation drops `y` entirely. Every item must appear.
-- Filter behavior, a missing root folder, and cancellation
+- Filter behavior, including the name search agreeing with Foundation's, a missing root folder, and cancellation

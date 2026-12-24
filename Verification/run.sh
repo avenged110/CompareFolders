@@ -8,6 +8,7 @@ swiftc -O -swift-version 6 -strict-memory-safety -target arm64-apple-macos15.6 \
     -o "$OUT/verify" \
     CompareFolders/Core/*.swift \
     CompareFolders/Model/*.swift \
-    CompareFolders/Support/OpenPanelPresenter.swift \
+    CompareFolders/Support/DebugLogKit.swift \
+    CompareFolders/Support/WindowKit.swift \
     Verification/main.swift
 "$OUT/verify"

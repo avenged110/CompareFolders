@@ -57,31 +57,37 @@ extension NSColor {
 }
 
 extension ComparisonRow {
-    /// The item's own name, without any of its parent folders.
+    /// The item's own name on one side, without any of its parent folders.
+    ///
+    /// Per side because the two can be spelled differently: `ReadMe` is paired
+    /// with `README`, and each column has to show the name its folder holds.
     ///
     /// Nesting is shown by indentation instead of by a path prefix: repeating
     /// the same long parent path on every row of a folder is a great deal of
     /// text that says nothing new.
-    var displayName: String {
-        DisplayName.normalized((displayPath as NSString).lastPathComponent)
+    func displayName(on side: FolderSide) -> String {
+        DisplayName.normalized(((path(on: side) ?? displayPath) as NSString).lastPathComponent)
     }
 
-    /// The glyph for this item, by type where the extension gives one away.
+    /// The glyph for this item on one side, by type where the extension gives
+    /// one away. Per side because a file on one can be a folder on the other.
     ///
     /// A link is a link whatever it is called: it is compared by its target
     /// path rather than by any bytes of its own, and a row that says "differs"
     /// means something different for a link than for a file, so the extension
     /// is not consulted at all.
-    var kindSymbol: String {
+    func kindSymbol(on side: FolderSide) -> String {
+        let attributes = attributes(on: side)
+        let kind = attributes?.kind ?? kind
         if kind == .symbolicLink { return FileTypeGlyph.symbolicLink }
         // An alias is checked before the extension, because an alias to a
         // photo is an alias rather than a photo: what the row is describing is
         // the pointer, whose size, dates and permissions are its own.
-        if (leftAttributes ?? rightAttributes)?.isAlias == true {
+        if attributes?.isAlias == true {
             return FileTypeGlyph.alias
         }
         if let symbol = FileTypeGlyph.symbol(
-            forExtension: (displayPath as NSString).pathExtension) {
+            forExtension: ((path(on: side) ?? displayPath) as NSString).pathExtension) {
             return symbol
         }
         return kind.isDirectory ? FileTypeGlyph.folder : FileTypeGlyph.file
@@ -94,8 +100,8 @@ extension ComparisonRow {
     /// Keyed off the glyph rather than the kind, so a document bundle such as
     /// a `.pages` file — a directory, as far as the file system is concerned —
     /// is not the one item in the list drawn as a blue text document.
-    var kindColor: NSColor {
-        kindSymbol == FileTypeGlyph.folder ? .systemBlue : .secondaryLabelColor
+    static func color(ofGlyph symbol: String) -> NSColor {
+        symbol == FileTypeGlyph.folder ? .systemBlue : .secondaryLabelColor
     }
 
     /// A plain-language list of exactly what differs, shown on hover.

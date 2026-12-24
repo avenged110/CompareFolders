@@ -24,6 +24,7 @@ import SwiftUI
 /// SwiftUI exposes none of this, which is why it is done here.
 private struct WindowIdentity: NSViewRepresentable {
     let tabTitle: String
+    let onClose: @MainActor () -> Void
 
     func makeNSView(context: Context) -> IdentityView {
         IdentityView(frame: .zero)
@@ -31,6 +32,7 @@ private struct WindowIdentity: NSViewRepresentable {
 
     func updateNSView(_ view: IdentityView, context: Context) {
         view.desiredTitle = tabTitle
+        view.onClose = onClose
         view.scheduleApply()
     }
 
@@ -44,6 +46,7 @@ private struct WindowIdentity: NSViewRepresentable {
     /// and then skipped entirely unless the name has actually changed.
     final class IdentityView: NSView {
         var desiredTitle = ""
+        var onClose: @MainActor () -> Void = {}
         private var appliedTitle: String?
         /// The window `appliedTitle` was applied to. A view that has moved to
         /// a different window has told that window nothing, however familiar
@@ -58,7 +61,16 @@ private struct WindowIdentity: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             scheduleApply()
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.willCloseNotification, object: nil)
+            if let window = unsafe window {
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(windowWillClose),
+                    name: NSWindow.willCloseNotification, object: window)
+            }
         }
+
+        @objc private func windowWillClose(_ notification: Notification) { onClose() }
 
         func scheduleApply() {
             guard !isScheduled else { return }
@@ -89,9 +101,12 @@ private struct WindowIdentity: NSViewRepresentable {
 }
 
 extension View {
-    /// Names this window's tab and its Window-menu entry.
-    func windowIdentity(tabTitle: String) -> some View {
-        background(WindowIdentity(tabTitle: tabTitle)
+    /// Names this window's tab and its Window-menu entry, and reports the
+    /// window closing — the window itself, which `onDisappear` does not promise.
+    func windowIdentity(
+        tabTitle: String, onClose: @escaping @MainActor () -> Void
+    ) -> some View {
+        background(WindowIdentity(tabTitle: tabTitle, onClose: onClose)
             .frame(width: 0, height: 0)
             .accessibilityHidden(true))
     }
@@ -116,7 +131,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var openNewWindow: (() -> Void)?
 
     private var shortcutMonitor: Any?
-    private var helpMenuObserver: MenuTrackingObserver?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // "Start Dictation" and "Emoji & Symbols" are injected into the Edit
@@ -127,15 +141,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        removeHelpMenu()
+        // Emptying the `.help` group leaves its title in the menu bar, and
+        // SwiftUI puts it back whenever the commands re-evaluate.
+        HelpMenuRemover.install()
         installShortcutMonitor()
-
-        // SwiftUI rebuilds the menu bar when commands re-evaluate, which can
-        // put the empty Help menu back. Removing it again whenever a menu is
-        // about to open means it is never seen; the removal is idempotent.
-        helpMenuObserver = MenuTrackingObserver { [weak self] _ in
-            self?.removeHelpMenu()
-        }
     }
 
     /// Closing the last tab quits.
@@ -160,25 +169,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installShortcutMonitor() {
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard event.modifierFlags
-                .intersection(.deviceIndependentFlagsMask) == [.command, .shift],
+                .intersection(.deviceIndependentFlagsMask)
+                .subtracting(.capsLock) == [.command, .shift],
                   event.charactersIgnoringModifiers?.lowercased() == "t"
             else { return event }
             NSApp.sendAction(#selector(NSWindow.toggleTabBar(_:)), to: nil, from: nil)
             return nil  // Consumed.
-        }
-    }
-
-    /// Removes the Help menu outright.
-    ///
-    /// Replacing the `.help` command group with nothing empties the menu but
-    /// leaves the (now pointless) title sitting in the menu bar, so the menu
-    /// itself has to be taken out here.
-    private func removeHelpMenu() {
-        guard let mainMenu = NSApp.mainMenu else { return }
-        if let help = mainMenu.items.first(where: {
-            $0.submenu?.title == "Help" || $0.title == "Help"
-        }) {
-            mainMenu.removeItem(help)
         }
     }
 
@@ -253,14 +249,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `keyWindow` alone is not enough: it is nil whenever the app is not
     /// active, which is exactly the case when the command arrives by keyboard
     /// shortcut as the app is being brought forward. Falling back through the
-    /// main window to any visible comparison window means a tab is still
+    /// main window to the frontmost comparison window means a tab is still
     /// created rather than a stray separate window.
+    ///
+    /// Only ever a comparison window: the About panel can be key, and a new
+    /// comparison must not become a tab of that.
     private var hostWindow: NSWindow? {
-        NSApp.keyWindow
-            ?? NSApp.mainWindow
-            ?? NSApp.windows.first {
-                $0.isVisible && $0.tabbingIdentifier == Self.tabbingIdentifier
-            }
+        ([NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 } + NSApp.orderedWindows)
+            .first { $0.isVisible && $0.tabbingIdentifier == Self.tabbingIdentifier }
     }
 }
-

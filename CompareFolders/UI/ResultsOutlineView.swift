@@ -232,7 +232,8 @@ struct ResultsOutlineView: NSViewRepresentable {
         ) -> NSView? {
             guard let tableColumn, let node = item as? RowNode else { return nil }
             let row = node.effectiveRow
-            let isLeft = tableColumn.identifier == FolderSide.left.columnIdentifier
+            let side: FolderSide = tableColumn.identifier
+                == FolderSide.left.columnIdentifier ? .left : .right
 
             let identifier = NSUserInterfaceItemIdentifier("cell")
             let cell = outlineView.makeView(withIdentifier: identifier, owner: self)
@@ -241,14 +242,12 @@ struct ResultsOutlineView: NSViewRepresentable {
             // The outline view indents the outline column itself, triangle
             // gutter included. The right column gets no such treatment, so it
             // reproduces both by hand and the two halves stay level.
-            let indent = isLeft
+            let indent = side == .left
                 ? 0
                 : CGFloat(row.depth) * Layout.indentPerLevel + Layout.disclosureGutter
 
             cell.configure(
-                with: row,
-                exists: isLeft ? row.existsOnLeft : row.existsOnRight,
-                extraIndent: indent)
+                with: row, on: side, extraIndent: indent)
             return cell
         }
 
@@ -325,10 +324,11 @@ struct ResultsOutlineView: NSViewRepresentable {
                     == FolderSide.right.columnIdentifier
             let row = node.row
             let side: FolderSide = clickedRight
-                ? (row.existsOnRight ? .right : .left)
-                : (row.existsOnLeft ? .left : .right)
+                ? (row.exists(on: .right) ? .right : .left)
+                : (row.exists(on: .left) ? .left : .right)
             reveal(on: side)
         }
+
         @objc private func revealLeft() { reveal(on: .left) }
         @objc private func revealRight() { reveal(on: .right) }
 
@@ -379,8 +379,11 @@ private final class ResultsOutline: NSOutlineView {
         //
         // Only on a row that was already selected: the first click on a row is
         // how it gets selected, and folding a folder shut as a side effect of
-        // selecting it would be worse than the aiming.
+        // selecting it would be worse than the aiming. And only a plain click:
+        // with ⌘, ⇧ or ⌃ down it is a change to the selection, or a request
+        // for the contextual menu.
         if event.clickCount == 1, clicked >= 0,
+           event.modifierFlags.isDisjoint(with: [.command, .shift, .control]),
            selectedRowIndexes.contains(clicked),
            let node = item(atRow: clicked) as? RowNode, node.isExpandable,
            // The triangle itself is left to AppKit, which does more with it
@@ -421,6 +424,14 @@ private final class ResultsOutline: NSOutlineView {
     /// folders inside each that the user had shut by hand.
     private var discarded: [ObjectIdentifier: [RowNode]] = [:]
 
+    /// Folders part-way through a staged open or close, whose
+    /// `visibleChildren` is for the moment a shortened list.
+    ///
+    /// The stages take about a third of a second, which is long enough for a
+    /// second click on the same triangle. That one is carried out plainly:
+    /// staging it as well would take the shortened list for the whole of it.
+    private var staged: Set<ObjectIdentifier> = []
+
     /// True while performing a later stage of a staged open or close, so the
     /// re-entrant call does the plain AppKit thing and nothing else.
     private var isStaging = false
@@ -439,6 +450,7 @@ private final class ResultsOutline: NSOutlineView {
     /// stop existing.
     func forgetDeferredState() {
         discarded.removeAll()
+        staged.removeAll()
         generation &+= 1
     }
 
@@ -476,7 +488,7 @@ private final class ResultsOutline: NSOutlineView {
     ///   past that point buys nothing and loses the animation.
     override func collapseItem(_ item: Any?, collapseChildren: Bool) {
         guard !isStaging, !collapseChildren, let node = item as? RowNode,
-              row(forItem: node) >= 0
+              !staged.contains(ObjectIdentifier(node)), row(forItem: node) >= 0
         else { super.collapseItem(item, collapseChildren: collapseChildren); return }
 
         let all = node.visibleChildren
@@ -510,6 +522,7 @@ private final class ResultsOutline: NSOutlineView {
         record(node)
 
         let stamp = generation
+        staged.insert(ObjectIdentifier(node))
         onNextTurn { [weak self] in
             self?.trimAndClose(node, all: all, kept: kept,
                                closed: folders > 0 ? closed : nil, stamp: stamp)
@@ -522,6 +535,11 @@ private final class ResultsOutline: NSOutlineView {
         // Nothing has been touched yet, so an abandoned stage leaves the rows
         // exactly as whatever replaced them left them.
         guard stamp == generation else { return }
+        // Its parent may have been closed since, taking its rows along.
+        guard row(forItem: node) >= 0, isItemExpanded(node) else {
+            staged.remove(ObjectIdentifier(node))
+            return
+        }
 
         // Everything below the window, dropped without animation. None of it is
         // on screen, so none of it is seen to go.
@@ -540,11 +558,10 @@ private final class ResultsOutline: NSOutlineView {
                 // Put the list back now the folder is shut and owns no rows, so
                 // nothing is left holding a shortened one: a folder in that
                 // state stops its own parent animating later.
-                self.withoutAnimation {
-                    node.visibleChildren = all
-                    self.reloadItem(node, reloadChildren: true)
-                }
+                self.restore(node, to: all)
                 if let closed { self.discarded[ObjectIdentifier(node)] = closed }
+                // Opened again in the meantime: finish that opening too.
+                if self.isItemExpanded(node) { self.reopenDiscarded(node) }
             }
         }
     }
@@ -558,7 +575,7 @@ private final class ResultsOutline: NSOutlineView {
     /// the bottom of the window where its arrival cannot be seen.
     override func expandItem(_ item: Any?, expandChildren: Bool) {
         guard !isStaging, !expandChildren, let node = item as? RowNode,
-              row(forItem: node) >= 0
+              !staged.contains(ObjectIdentifier(node)), row(forItem: node) >= 0
         else { super.expandItem(item, expandChildren: expandChildren); return }
 
         let all = node.visibleChildren
@@ -571,6 +588,7 @@ private final class ResultsOutline: NSOutlineView {
             }
             return
         }
+        staged.insert(ObjectIdentifier(node))
         onNextTurn { [weak self] in self?.trimAndOpen(node, all: all, stamp: stamp) }
     }
 
@@ -591,6 +609,13 @@ private final class ResultsOutline: NSOutlineView {
             self.isStaging = false
             self.afterAnimating { [weak self] in
                 guard let self, stamp == self.generation else { return }
+                // Closed again, or its parent was: there are no rows to add,
+                // only the whole list to put back.
+                guard self.row(forItem: node) >= 0, self.isItemExpanded(node) else {
+                    self.restore(node, to: all)
+                    return
+                }
+                self.staged.remove(ObjectIdentifier(node))
                 self.withoutAnimation {
                     node.visibleChildren = all
                     self.insertItems(at: IndexSet(kept..<all.count),
@@ -601,6 +626,15 @@ private final class ResultsOutline: NSOutlineView {
                     self.reopenDiscarded(node)
                 }
             }
+        }
+    }
+
+    /// Ends a folder's staging by giving it back its whole list.
+    private func restore(_ node: RowNode, to all: [RowNode]) {
+        staged.remove(ObjectIdentifier(node))
+        withoutAnimation {
+            node.visibleChildren = all
+            reloadItem(node, reloadChildren: true)
         }
     }
 
@@ -752,7 +786,7 @@ private final class ComparisonCellView: NSTableCellView {
         return image
     }
 
-    func configure(with row: ComparisonRow, exists: Bool, extraIndent: CGFloat) {
+    func configure(with row: ComparisonRow, on side: FolderSide, extraIndent: CGFloat) {
         leadingConstraint.constant = ResultsOutlineView.Layout.baseInset + extraIndent
 
         // Only a row with something to say says it. A tooltip that appears
@@ -761,7 +795,7 @@ private final class ComparisonCellView: NSTableCellView {
         toolTip = row.isIdentical ? nil : row.differenceDescription
 
         let status = RowStatus(row)
-        guard exists else {
+        guard row.exists(on: side) else {
             // Nothing on this side at all. An em dash reads as "absent" far
             // more clearly than an empty cell, which just looks like a bug —
             // and it takes the row's own color, because an item present on
@@ -776,10 +810,11 @@ private final class ComparisonCellView: NSTableCellView {
             return
         }
 
-        icon.image = Self.glyph(named: row.kindSymbol)
-        label.stringValue = row.displayName
+        let symbol = row.kindSymbol(on: side)
+        icon.image = Self.glyph(named: symbol)
+        label.stringValue = row.displayName(on: side)
         restingTextColor = status.nameColor
-        restingIconColor = row.kindColor
+        restingIconColor = ComparisonRow.color(ofGlyph: symbol)
         applyColors()
     }
 

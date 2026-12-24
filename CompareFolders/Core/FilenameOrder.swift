@@ -36,8 +36,7 @@ import Foundation
 /// them.
 ///
 /// A numeric reading is still wanted for the *order* names are listed in,
-/// where nothing is decided by it, and it lives in `naturalOptions` alone.
-/// Width folding is not kept even for that, for a reason given there.
+/// where nothing is decided by it, and it lives in `naturalCompare` alone.
 enum FilenameOrder {
 
     /// The form of a name that decides which item it is.
@@ -47,24 +46,87 @@ enum FilenameOrder {
     /// accounted for and nothing else is.
     ///
     /// Being a key rather than a comparison also makes identity *provably*
-    /// transitive: it is plain equality on a derived value. The collator does
-    /// not manage that. Asked directly it will call `FⅣ` equal to `ﬁ`, and
-    /// then order those same two names as different when handed them the other
-    /// way round.
+    /// transitive: it is plain equality on a derived value. A collator does
+    /// not manage that.
     private static func identityKey(_ name: String) -> String {
         name.lowercased()
     }
 
-    /// The natural reading order: `file2` before `file10`.
+    /// The natural reading order: `file2` before `file10`, ignoring case.
     ///
-    /// Width folding is left out here too, to keep the ordering and the
-    /// identity rule talking about the same things. With it in, the collator
-    /// reads `１０` as ten when set beside `10` but not when set beside `3`,
-    /// which orders those three names in a cycle — and a sort given a cycle
-    /// has no defined result, so the two sides of a comparison can shelve a
-    /// shared name differently and the walk then misses it.
-    private static let naturalOptions: String.CompareOptions =
-        [.caseInsensitive, .numeric]
+    /// Written out here rather than asked of `NSString.compare`, which is not
+    /// a consistent order: with accented letters or kana in play it can put
+    /// one name before a second *and* the second before the first, the more so
+    /// when one side stores its names decomposed. A sort given a cycle has no
+    /// defined result, so the two sides of a comparison would shelve a shared
+    /// name differently and the walk would report it missing from both.
+    ///
+    /// This cannot do that. Each name is read as a sequence of elements — a
+    /// run of ASCII digits is one element, worth its value, and anything else
+    /// is one element per scalar of the lower-cased, decomposed name — and the
+    /// sequences are compared element by element. A number set against a
+    /// character stands where the digits themselves do, and no character lies
+    /// between `0` and `9`, so every pair of elements has one fixed order.
+    private static func naturalCompare(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        // ASCII needs no decomposing, and is what nearly every name is.
+        if isASCII(lhs) && isASCII(rhs) {
+            return compareElements(lhs.utf8.lazy.map { UInt32(lowercasedASCII($0)) },
+                                   rhs.utf8.lazy.map { UInt32(lowercasedASCII($0)) })
+        }
+        return compareElements(
+            identityKey(lhs).decomposedStringWithCanonicalMapping.unicodeScalars.lazy.map(\.value),
+            identityKey(rhs).decomposedStringWithCanonicalMapping.unicodeScalars.lazy.map(\.value))
+    }
+
+    private static func isASCII(_ name: String) -> Bool {
+        name.utf8.allSatisfy { $0 < 0x80 }
+    }
+
+    /// `byte`, lower-cased if it is an ASCII capital.
+    static func lowercasedASCII(_ byte: UInt8) -> UInt8 {
+        byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z") ? byte | 0x20 : byte
+    }
+
+    private static func compareElements<S: Sequence<UInt32>>(
+        _ lhs: S, _ rhs: S
+    ) -> ComparisonResult {
+        func isDigit(_ value: UInt32) -> Bool { value >= 0x30 && value <= 0x39 }
+
+        var left = lhs.makeIterator(), right = rhs.makeIterator()
+        var l = left.next(), r = right.next()
+        while let a = l, let b = r {
+            guard isDigit(a), isDigit(b) else {
+                if a != b { return a < b ? .orderedAscending : .orderedDescending }
+                l = left.next()
+                r = right.next()
+                continue
+            }
+            // Two numbers. Leading zeros carry no value; after them the longer
+            // run is the larger number, and between runs of equal length the
+            // first differing digit decides. No run is too long for this.
+            while l == 0x30 { l = left.next() }
+            while r == 0x30 { r = right.next() }
+            var firstDifference = ComparisonResult.orderedSame
+            while true {
+                let leftDigit = l.flatMap { isDigit($0) ? $0 : nil }
+                let rightDigit = r.flatMap { isDigit($0) ? $0 : nil }
+                guard let leftDigit, let rightDigit else {
+                    if leftDigit != nil { return .orderedDescending }
+                    if rightDigit != nil { return .orderedAscending }
+                    break
+                }
+                if firstDifference == .orderedSame && leftDigit != rightDigit {
+                    firstDifference = leftDigit < rightDigit
+                        ? .orderedAscending : .orderedDescending
+                }
+                l = left.next()
+                r = right.next()
+            }
+            if firstDifference != .orderedSame { return firstDifference }
+        }
+        if l == nil && r == nil { return .orderedSame }
+        return l == nil ? .orderedAscending : .orderedDescending
+    }
 
     /// Ordering used to sort the children of a directory.
     ///
@@ -85,7 +147,7 @@ enum FilenameOrder {
     static func sortingCompare(_ lhs: String, _ rhs: String) -> ComparisonResult {
         if lhs == rhs { return .orderedSame }
 
-        let natural = (lhs as NSString).compare(rhs, options: naturalOptions)
+        let natural = naturalCompare(lhs, rhs)
         if natural != .orderedSame { return natural }
 
         let leftKey = identityKey(lhs), rightKey = identityKey(rhs)

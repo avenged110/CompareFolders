@@ -64,17 +64,18 @@ enum DirectoryScanner {
         // underneath them, which is asked about once, here — see `StorageMedium`.
         let width = StorageMedium.atPath(root).scanWidth
 
-        if width <= 1 {
-            walk(state, cancellation: cancellation, progress: progress)
-        } else {
-            let group = DispatchGroup()
-            for _ in 0 ..< width {
-                DispatchQueue.global(qos: .userInitiated).async(group: group) {
-                    walk(state, cancellation: cancellation, progress: progress)
-                }
+        // This thread is one of the workers, and its own walk returns only once
+        // every folder has been read — so there is nothing to wait for
+        // afterwards. Waiting for the helpers to *end* would be waiting for
+        // them to start, which they cannot while enough other tabs' scans hold
+        // every thread in the pool, each waiting in the same way. One that
+        // starts late finds nothing left to do.
+        for _ in 1 ..< max(width, 1) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                walk(state, cancellation: cancellation, progress: progress)
             }
-            group.wait()
         }
+        walk(state, cancellation: cancellation, progress: progress)
 
         let (nodes, childIndices, found) = state.finished()
         diagnostics.append(contentsOf: found)
@@ -124,8 +125,6 @@ enum DirectoryScanner {
                 progress(items)
             }
         }
-
-        state.collect(diagnostics)
     }
 
     /// The arena being built, and the list of folders still to be opened.
@@ -216,21 +215,16 @@ enum DirectoryScanner {
             return nodes.count - 1
         }
 
-        /// Hands over diagnostics a worker raised outside `attach` — one from a
-        /// directory it could not open at all, which produced no entries.
-        func collect(_ found: [Diagnostic]) {
-            guard !found.isEmpty else { return }
-            lock.lock()
-            diagnostics.append(contentsOf: found)
-            lock.unlock()
-        }
-
-        /// The finished arena. Called once every worker has stopped.
+        /// The finished arena. Called once a worker has been told there is
+        /// nothing left. After a cancellation another may still be attaching
+        /// its last folder, which is why this takes the lock like the rest.
         ///
         /// Diagnostics come back in `Diagnostic.ordered`'s stable order, so a
         /// scan reports the same list however its threads were scheduled.
         func finished() -> ([ScanNode], [Int32], [Diagnostic]) {
-            (nodes, childIndices, Diagnostic.ordered(diagnostics))
+            lock.lock()
+            defer { lock.unlock() }
+            return (nodes, childIndices, Diagnostic.ordered(diagnostics))
         }
     }
 
@@ -332,26 +326,18 @@ enum DirectoryScanner {
     /// Extracts a filename from a `dirent`, skipping `.` and `..`.
     ///
     /// `readdir` hands back a pointer into the directory stream's own buffer,
-    /// valid until the next call — so the record is copied out at once, and
-    /// the name read from that copy through a buffer no longer than the name
-    /// field, whatever `d_namlen` claims.
+    /// valid until the next call, so the name is copied out at once. It is
+    /// read in place rather than from a copy of the whole record: a record is
+    /// only as long as its name needs, so copying all of `dirent`'s declared
+    /// kilobyte would read past the last record and off the end of the buffer.
     private static func filename(from entry: UnsafeMutablePointer<dirent>) -> String? {
-        var record = unsafe entry.pointee
-        let length = Int(record.d_namlen)
-        if length == 0 { return nil }
-
-        return unsafe withUnsafeBytes(of: &record.d_name) { raw -> String? in
-            let name = unsafe raw.prefix(length)
-            // Skip "." and ".."
-            let dot = UInt8(ascii: ".")
-            if unsafe name.first == dot {
-                if length == 1 { return nil }
-                if unsafe length == 2 && name.last == dot { return nil }
-            }
-            return unsafe FileManager.default.string(
-                withFileSystemRepresentation: raw.baseAddress!.assumingMemoryBound(to: CChar.self),
-                length: name.count)
-        }
+        let length = Int(unsafe entry.pointee.d_namlen)
+        guard length > 0,
+              let offset = MemoryLayout<dirent>.offset(of: \.d_name) else { return nil }
+        let bytes = unsafe UnsafeRawBufferPointer(
+            start: UnsafeRawPointer(entry) + offset, count: length)
+        let name = unsafe String(decoding: bytes, as: UTF8.self)
+        return name == "." || name == ".." ? nil : name
     }
 
     // MARK: - Attributes

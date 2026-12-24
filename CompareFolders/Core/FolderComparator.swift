@@ -36,8 +36,13 @@ enum FolderComparator {
         var pending: [PendingContentCheck] = []
         let wantsContent = options.contains(.fileContent)
 
-        /// Appends a row and returns nothing; `id` is the row's position.
+        /// Appends a row and returns its position, which is also its `id`.
+        ///
+        /// Depth and hiddenness are taken from the parent's row, already
+        /// emitted, rather than searched for in the path: on a large tree
+        /// those searches cost more than the rest of the walk put together.
         func emit(
+            name: String,
             flags: ComparisonFlags,
             kind: FileKind,
             leftPath: String?,
@@ -47,7 +52,7 @@ enum FolderComparator {
             parent: Int32
         ) -> Int {
             let index = rows.count
-            let path = leftPath ?? rightPath ?? ""
+            let enclosing = parent >= 0 ? rows[Int(parent)] : nil
             rows.append(ComparisonRow(
                 id: Int32(index),
                 flags: flags,
@@ -57,8 +62,9 @@ enum FolderComparator {
                 leftAttributes: leftAttributes,
                 rightAttributes: rightAttributes,
                 parent: parent,
-                depth: Int32(path.utf8.count(where: { $0 == UInt8(ascii: "/") })),
-                isHidden: isHidden(leftPath) || isHidden(rightPath)))
+                depth: enclosing.map { $0.depth + 1 } ?? 0,
+                isHidden: enclosing?.isHidden == true
+                    || name.utf8.first == UInt8(ascii: ".")))
             return index
         }
 
@@ -75,6 +81,7 @@ enum FolderComparator {
             let node = tree[index]
             let path = prefix.isEmpty ? node.name : prefix + "/" + node.name
             _ = emit(
+                name: node.name,
                 flags: isLeft ? .removed : .added,
                 kind: node.kind,
                 leftPath: isLeft ? path : nil,
@@ -145,7 +152,21 @@ enum FolderComparator {
 
             let leftChild = level.leftChildren[l]
             let rightChild = level.rightChildren[r]
-            switch FilenameOrder.matchingCompare(left[leftChild].name, right[rightChild].name) {
+            let leftName = left[leftChild].name
+            let rightName = right[rightChild].name
+            var order = FilenameOrder.matchingCompare(leftName, rightName)
+            if order == .orderedSame && leftName != rightName {
+                // The same item but for case. A case-sensitive volume can hold
+                // both spellings at once, so an exact counterpart further along
+                // has first claim: pairing `File` with `file` while a real
+                // `file` waits behind it would report that one as missing.
+                if spelling(rightName, isAheadOf: l, in: level.leftChildren, left) {
+                    order = .orderedAscending
+                } else if spelling(leftName, isAheadOf: r, in: level.rightChildren, right) {
+                    order = .orderedDescending
+                }
+            }
+            switch order {
             case .orderedSame:
                 // Advanced before pairing: a matched folder pushes its own
                 // level, and this one must resume past it afterwards.
@@ -163,6 +184,21 @@ enum FolderComparator {
             }
         }
 
+        /// Whether `name`, spelled exactly so, follows `position` among
+        /// `children`. Every spelling of one item sorts together, so the search
+        /// ends at the first name that is a different item.
+        func spelling(
+            _ name: String, isAheadOf position: Int,
+            in children: ArraySlice<Int32>, _ tree: DirectoryTree
+        ) -> Bool {
+            for index in children[(position + 1)...] {
+                let other = tree[index].name
+                if other == name { return true }
+                if FilenameOrder.matchingCompare(other, name) != .orderedSame { return false }
+            }
+            return false
+        }
+
         /// Handles two items that matched by name.
         func pair(
             _ leftIndex: Int32, _ rightIndex: Int32,
@@ -178,6 +214,7 @@ enum FolderComparator {
             guard leftNode.kind == rightNode.kind else {
                 // Same name, different sort of object entirely.
                 _ = emit(
+                    name: leftNode.name,
                     flags: .replaced, kind: leftNode.kind,
                     leftPath: leftPath, rightPath: rightPath,
                     leftAttributes: leftNode.attributes,
@@ -188,6 +225,7 @@ enum FolderComparator {
 
             let flags = attributeFlags(leftNode.attributes, rightNode.attributes)
             let rowIndex = emit(
+                name: leftNode.name,
                 flags: flags, kind: leftNode.kind,
                 leftPath: leftPath, rightPath: rightPath,
                 leftAttributes: leftNode.attributes,
@@ -254,11 +292,5 @@ enum FolderComparator {
             if left.resourceSize != right.resourceSize { flags.insert(.resourceSize) }
         }
         return flags
-    }
-
-    /// True when any component of the path begins with a dot.
-    private static func isHidden(_ path: String?) -> Bool {
-        guard let path else { return false }
-        return path.hasPrefix(".") || path.contains("/.")
     }
 }

@@ -67,6 +67,50 @@ extension ComparisonResults {
     var paths: [String] { rows.map(\.displayPath) }
 }
 
+extension ComparisonFilter {
+    /// The filter's rules over a flat result set. The app filters the `RowNode`
+    /// tree instead, which also keeps a rejected folder whose children survive.
+    func apply(to rows: [ComparisonRow]) -> [ComparisonRow] {
+        let search = PathSearch(searchText)
+        return rows.map(effective).filter { accepts($0, matching: search) }
+    }
+}
+
+/// A one-level tree made without touching a disk, for names no single volume
+/// on this machine would hold together.
+func flatTree(_ names: [String]) -> DirectoryTree {
+    func node(_ name: String, _ kind: FileKind, parent: Int32) -> ScanNode {
+        ScanNode(name: name, attributes: FileAttributes(
+            kind: kind, permissions: 0o644, userID: 501, groupID: 20,
+            creationDate: Timestamp(seconds: 1), modificationDate: Timestamp(seconds: 1),
+            dataSize: 0, resourceSize: 0), parent: parent, childrenStart: 0, childrenCount: 0)
+    }
+    let sorted = names.sorted { FilenameOrder.sortingCompare($0, $1) == .orderedAscending }
+    var root = node("root", .directory, parent: -1)
+    root.childrenCount = Int32(sorted.count)
+    return DirectoryTree(
+        rootPath: "/root", nodes: [root] + sorted.map { node($0, .file, parent: 0) },
+        childIndices: sorted.indices.map { Int32($0 + 1) })
+}
+
+func match(_ left: [String], _ right: [String]) -> [ComparisonRow] {
+    FolderComparator.compare(
+        left: flatTree(left), right: flatTree(right),
+        options: [], cancellation: CancellationFlag()).rows
+}
+
+/// The same sequence on every run, so a failure can be reproduced.
+struct SeededGenerator: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
 // MARK: - Fixtures
 
 let epoch = Date(timeIntervalSince1970: 1_700_000_000)
@@ -281,7 +325,7 @@ for (left, right) in [("1", "\u{FF11}"), ("A", "\u{FF21}"), ("file", "\u{FB01}le
 let folded = await run(contents: true, left: "foldL", right: "foldR")
 expect(folded.rows.count == 8,
        "four distinct names on each side are eight findings, got \(folded.paths)")
-expect(folded.rows.allSatisfy { !$0.isIdentical && ($0.existsOnLeft != $0.existsOnRight) },
+expect(folded.rows.allSatisfy { !$0.isIdentical && ($0.exists(on: .left) != $0.exists(on: .right)) },
        "none of these names denote the same item, so every row is one-sided")
 
 // The folds that *are* real must survive: volumes fold case, and volumes
@@ -356,7 +400,10 @@ for stem in ["file", "File", "FILE", "img", "a", "z"] {
 }
 corpus += ["café", "cafe\u{0301}", "CAFÉ", "ﬁle", "Straße", "Strasse", "ss", "ß",
            "Ａ", "A", "a b", "a-b", "ab", ".dot", "~tmp", "v1.0", "v1.00",
-           "2024-1-1", "2024-01-01", "track 1", "track 01"]
+           "2024-1-1", "2024-01-01", "track 1", "track 01",
+           "eé", "é_", "ée", "e\u{301}e", "aÅ", "Å_", "A\u{30A}_", "かが", "がS", "か",
+           "Iİ2", "İ ", "i\u{307}", "ΑΣ", "ας", "f12345678901234567890123",
+           "f12345678901234567890124"]
 corpus = Array(Set(corpus)).sorted()
 
 func direction(_ result: ComparisonResult) -> Int {
@@ -427,6 +474,68 @@ for a in corpus {
 expect(orderViolations == 0,
        "the sort must be antisymmetric and transitive (\(orderViolations) violations)")
 
+// The same names on both sides, listed in different orders and with some stored
+// decomposed, must always pair up. A collator that is not a consistent order
+// sorts the two sides differently and reports shared files as missing.
+section("Accented names in any order")
+for alphabet in [["e", "é", "è", "E", "É", "a", "à", "s", " ", "1"],
+                 ["a", "å", "A", "Å", "o", "ö", "_", "1"],
+                 ["か", "が", "は", "ば", "ぱ", "カ", "ガ", " ", "1"],
+                 ["i", "ı", "İ", "I", "s", "ş", "1", " "]] {
+    var random = SeededGenerator(state: 7)
+    var phantoms = 0
+    for _ in 0 ..< 300 {
+        var keys = Set<String>()
+        var names: [String] = []
+        for _ in 0 ..< 30 {
+            let length = Int.random(in: 1 ... 5, using: &random)
+            let name = (0 ..< length).map { _ in alphabet.randomElement(using: &random)! }.joined()
+            if keys.insert(name.lowercased()).inserted { names.append(name) }
+        }
+        let other = names.shuffled(using: &random).map {
+            Bool.random(using: &random) ? $0.decomposedStringWithCanonicalMapping : $0
+        }
+        phantoms += match(names, other).count(where: { !$0.exists(on: .left) || !$0.exists(on: .right) })
+    }
+    expect(phantoms == 0, "shared names must all pair up, but \(phantoms) were "
+           + "reported missing over the letters \(alphabet)")
+}
+
+// The order written out in `FilenameOrder` must be the one it replaced wherever
+// that one was sound, which for ASCII is everywhere.
+section("ASCII order")
+do {
+    var random = SeededGenerator(state: 11)
+    let pieces = (0x20 ..< 0x7F).map { String(UnicodeScalar(UInt8($0))) } + ["0", "00", "1", "10", "9"]
+    var differences = 0
+    for _ in 0 ..< 200_000 {
+        func name() -> String {
+            (0 ..< Int.random(in: 1 ... 5, using: &random))
+                .map { _ in pieces.randomElement(using: &random)! }.joined()
+        }
+        let a = name(), b = name()
+        let expected = (a as NSString).compare(b, options: [.caseInsensitive, .numeric])
+        if expected != .orderedSame && FilenameOrder.sortingCompare(a, b) != expected {
+            differences += 1
+        }
+    }
+    expect(differences == 0, "\(differences) ASCII pairs changed places")
+}
+
+// A case-sensitive volume can hold two spellings of one name. The exact
+// counterpart has first claim on each.
+section("Spellings that differ only in case")
+for (left, right, expected) in [
+    (["File1", "file1"], ["file1"], ["File1|-", "file1|file1"]),
+    (["file1"], ["File1", "file1"], ["-|File1", "file1|file1"]),
+    (["Makefile"], ["Makefile", "makefile"], ["Makefile|Makefile", "-|makefile"]),
+    (["FILE", "file"], ["File", "file"], ["FILE|File", "file|file"]),
+    (["ReadMe"], ["README"], ["ReadMe|README"])
+] {
+    let rows = match(left, right).map { "\($0.leftPath ?? "-")|\($0.rightPath ?? "-")" }
+    expect(rows == expected, "\(left) against \(right) must give \(expected), got \(rows)")
+}
+
 // MARK: - Identical trees
 
 section("Identical trees")
@@ -485,6 +594,31 @@ search.searchText = "SNEAK"
 expect(search.apply(to: exact.rows).map(\.displayPath) == ["sneaky.txt"],
        "search must be case-insensitive substring matching")
 
+// The byte search stands in for Foundation's and must give its answers.
+do {
+    var random = SeededGenerator(state: 3)
+    let pieces = ["a", "A", "b", "B", "/", ".", " ", "[", "{", "@", "`", "1", "é", "e\u{301}",
+                  "K", "ß", "\r", "\n"]
+    var differences = 0
+    for _ in 0 ..< 100_000 {
+        func text(_ lengths: ClosedRange<Int>) -> String {
+            (0 ..< Int.random(in: lengths, using: &random))
+                .map { _ in pieces.randomElement(using: &random)! }.joined()
+        }
+        let path = text(0 ... 9), wanted = text(1 ... 3)
+        let expected = path.range(of: wanted, options: .caseInsensitive) != nil
+        if PathSearch(wanted).matches(path) != expected { differences += 1 }
+    }
+    expect(differences == 0, "\(differences) searches disagree with Foundation's")
+}
+expect(PathSearch("").matches("anything"), "an empty search must match everything")
+
+mkdir("nestL/.git/refs"); mkdir("nestR/.git/refs")
+write("nestL/.git/refs/head", "x"); write("nestR/.git/refs/head", "x")
+let nested = await run(contents: false, left: "nestL", right: "nestR")
+expect(nested.rows.map(\.depth) == [0, 1, 2] && nested.rows.allSatisfy(\.isHidden),
+       "everything inside a dot-directory is hidden, and one level deeper than its folder")
+
 // MARK: - Unrecorded creation dates
 
 // A volume that keeps no birth times answers with the epoch for everything on
@@ -536,8 +670,6 @@ expect(counted.removed == exact.rows.filter { $0.flags.contains(.removed) }.coun
 expect(counted.identical + counted.modified + counted.added + counted.removed
        == exact.rows.count,
        "the four headline counts must partition the rows exactly once each")
-expect(counted.differingItems == exact.rows.count - counted.identical,
-       "differing items must be everything that is not identical")
 
 // Each individual difference counter against its own flag.
 func rowsWith(_ flag: ComparisonFlags) -> Int { exact.rows.filter { $0.flags.contains(flag) }.count }
@@ -565,7 +697,7 @@ expect(counted.differences.resourceFork
        "resource-fork count must match either fork flag")
 // An empty comparison must not invent anything.
 let blank = ComparisonSummary(rows: [])
-expect(blank.total == 0 && blank.differingItems == 0 && blank.differences.described.isEmpty,
+expect(blank.total == 0 && blank.differences.described.isEmpty,
        "an empty result must report nothing at all")
 
 // MARK: - Missing folder
@@ -737,6 +869,36 @@ expect(stoppedCleanly,
 expect(tally.afterStop < 32,
        "reads must stop promptly after cancellation, but \(tally.afterStop) files "
        + "were still compared afterwards")
+
+// Every tab shares one pool of threads. Enough byte-for-byte comparisons at
+// once used to fill it with reads that were each waiting for a second thread,
+// and all of them hung for good.
+section("Many comparisons at once")
+mkdir("manyL"); mkdir("manyR")
+for i in 0 ..< 1500 {
+    write("manyL/f\(i)", "payload \(i)")
+    write("manyR/f\(i)", "payload \(i)")
+}
+DispatchQueue(label: "watchdog").asyncAfter(deadline: .now() + 120) {
+    print("  FAIL: simultaneous comparisons never finished")
+    exit(1)
+}
+let manyLeft = base + "/manyL", manyRight = base + "/manyR"
+let finished = await withTaskGroup(of: Int.self) { group in
+    for _ in 0 ..< 48 {
+        group.addTask {
+            let results = try? await ComparisonEngine.run(
+                leftRoot: manyLeft, rightRoot: manyRight,
+                options: [.fileContent], progress: { _ in })
+            return results?.rows.count(where: { !$0.flags.contains(.dataContent) }) ?? 0
+        }
+    }
+    var total = 0
+    for await count in group { total += count }
+    return total
+}
+expect(finished == 48 * 1500,
+       "forty-eight comparisons at once must each match 1,500 files, got \(finished) matches")
 
 section("Very deep nesting")
 

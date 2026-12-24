@@ -12,7 +12,7 @@ import Foundation
 ///
 /// This app is sandboxed and holds only `files.user-selected.read-only`, so a
 /// folder is readable purely because the user pointed at it. The URL handed
-/// back by `fileImporter` — or by a drag — carries a sandbox extension token,
+/// back by the open panel — or by a drag — carries a sandbox extension token,
 /// and that token has to be *claimed* with
 /// `startAccessingSecurityScopedResource()` before anything can be read. Skip
 /// that call and every `opendir` and `open` fails with `EPERM`, no matter that

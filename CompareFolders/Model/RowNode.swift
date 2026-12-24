@@ -66,14 +66,15 @@ extension ComparisonFilter {
     /// off screen — the exact opposite of what the filter is for.
     @MainActor
     func apply(to roots: [RowNode]) -> [RowNode] {
-        roots.compactMap(prune)
+        let search = PathSearch(searchText)
+        return roots.compactMap { prune($0, search) }
     }
 
     @MainActor
-    private func prune(_ node: RowNode) -> RowNode? {
-        node.visibleChildren = node.children.compactMap(prune)
+    private func prune(_ node: RowNode, _ search: PathSearch) -> RowNode? {
+        node.visibleChildren = node.children.compactMap { prune($0, search) }
         node.effectiveRow = effective(node.row)
-        if accepts(node.effectiveRow) || !node.visibleChildren.isEmpty {
+        if !node.visibleChildren.isEmpty || accepts(node.effectiveRow, matching: search) {
             return node
         }
         return nil

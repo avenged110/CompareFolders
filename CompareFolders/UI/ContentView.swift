@@ -39,7 +39,10 @@ struct ContentView: View {
         // document, but there is no document here — and with several tabs
         // open, a constant title is what keeps the app identifiable.
         .navigationTitle("Compare Folders")
-        .windowIdentity(tabTitle: session.tabTitle)
+        // Closing the tab stops its comparison. The task keeps the session
+        // alive, so a byte-for-byte pass would otherwise go on reading both
+        // folders to the end with no window left to show it or to stop it.
+        .windowIdentity(tabTitle: session.tabTitle) { session.cancel() }
         .focusedSceneValue(\.comparisonSession, session)
     }
 
@@ -103,7 +106,7 @@ struct ContentView: View {
     @ViewBuilder
     private var emptyResults: some View {
         let total = session.summary.total
-        let blocked = total == 0 && !session.results.diagnostics.isEmpty
+        let blocked = session.isBlocked
         TablePlaceholder(
             emblem: .symbol(blocked
                             ? "exclamationmark.triangle.fill"
@@ -112,7 +115,7 @@ struct ContentView: View {
                 ? "Nothing to Compare"
                 : (total == 0 ? "Both Folders Empty" : "All Results Filtered Out"),
             message: blocked
-                ? "Nothing in either folder could be read. Further details below."
+                ? "One or both folders could not be read. Further details below."
                 : (total == 0
                    ? nil
                    : "\(total.formatted()) items were compared."))
@@ -184,7 +187,6 @@ struct ContentView: View {
 
     /// Decimal units, matching what the Finder reports for the same file.
     private static let byteUnits = ["bytes", "KB", "MB", "GB", "TB", "PB"]
-
 }
 
 /// The soft edge a bar casts onto the list it abuts.
@@ -255,6 +257,8 @@ private struct StatusBar: View {
     /// The finished comparison in one line: how much was looked at, and then,
     /// in brackets, every way in which any of it differs.
     private var counts: String {
+        // "No differences" would be a finding, and nothing was found out.
+        if session.isBlocked { return "Nothing compared" }
         let summary = session.summary
         var items = summary.total == 1
             ? "1 comparison"
