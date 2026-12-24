@@ -21,31 +21,6 @@ import SwiftUI
 /// either place changes the one object that both are reading, and the other
 /// menu shows the new state the next time it is opened.
 
-/// A heading inside a menu.
-///
-/// A plain item rather than a `Section` header: the same type, font, size and
-/// weight as the switches it introduces, differing only in color and the
-/// colon, so the menu reads as one list of labeled groups instead of three
-/// lists with small-print titles.
-///
-/// Styled rather than disabled. A bare `Text` in a menu is already not
-/// selectable, so `.disabled(true)` would add nothing but the disabled gray —
-/// and that gray is exactly what the third "Hide By Kind" item wears when two
-/// are already checked. A heading in the same color would read as one more
-/// switch that cannot be thrown right now. `.secondary` is lower in contrast
-/// than the selectable items but never matches the disabled ones, which is the
-/// distinction that matters.
-private struct MenuCaption: View {
-    let text: String
-
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text("\(text):")
-            .foregroundStyle(.secondary)
-    }
-}
-
 /// Which of the comparison's findings to show.
 struct FilterMenuItems: View {
     @Bindable var session: ComparisonSession
@@ -58,7 +33,37 @@ struct FilterMenuItems: View {
     var showsTitle = false
 
     var body: some View {
-        if showsTitle { MenuCaption("Filter Results") }
+        if showsTitle {
+            Section("Filter Results") { noneToggle }
+        } else {
+            noneToggle
+        }
+
+        Section("Hide") {
+            Toggle("Identical items", isOn: $session.filter.hideIdentical)
+            Toggle("Hidden items", isOn: $session.filter.hideHidden)
+        }
+
+        Section("Hide By Kind") {
+            // At most two of the three. Every row is a file, a folder or a
+            // symbolic link, so checking all three would empty the list
+            // whatever else the filter said — a state with one meaning and no
+            // use. The third item grays out instead of being allowed to say
+            // nothing, and unchecking either of the other two returns it.
+            kindToggle("Files", isOn: $session.filter.hideFiles)
+            kindToggle("Folders", isOn: $session.filter.hideFolders)
+            kindToggle("Symbolic links", isOn: $session.filter.hideSymbolicLinks)
+        }
+
+        Section("Treat As Identical") {
+            Toggle("Differing permissions", isOn: $session.filter.ignorePermissions)
+            Toggle("Differing creation dates", isOn: $session.filter.ignoreCreationDates)
+            Toggle("Differing modification dates",
+                   isOn: $session.filter.ignoreModificationDates)
+        }
+    }
+
+    private var noneToggle: some View {
         // "None" is never absent and never the only thing unchecked: it is on
         // exactly when nothing else is, so the menu always shows one checkmark
         // and a user can always get back to an unfiltered list without hunting
@@ -70,29 +75,6 @@ struct FilterMenuItems: View {
             set: { if $0 { session.filter.clearOptions() } })) {
             Text("None")
         }
-        Divider()
-
-        MenuCaption("Hide")
-        Toggle("Identical items", isOn: $session.filter.hideIdentical)
-        Toggle("Hidden items", isOn: $session.filter.hideHidden)
-        Divider()
-
-        MenuCaption("Hide By Kind")
-        // At most two of the three. Every row is a file, a folder or a symbolic
-        // link, so checking all three would empty the list whatever else the
-        // filter said — a state with one meaning and no use. The third item
-        // grays out instead of being allowed to say nothing, and unchecking
-        // either of the other two returns it.
-        kindToggle("Files", isOn: $session.filter.hideFiles)
-        kindToggle("Folders", isOn: $session.filter.hideFolders)
-        kindToggle("Symbolic links", isOn: $session.filter.hideSymbolicLinks)
-        Divider()
-
-        MenuCaption("Treat As Identical")
-        Toggle("Differing permissions", isOn: $session.filter.ignorePermissions)
-        Toggle("Differing creation dates", isOn: $session.filter.ignoreCreationDates)
-        Toggle("Differing modification dates",
-               isOn: $session.filter.ignoreModificationDates)
     }
 
     /// A "Hide by Kind" switch, disabled when it is the last kind still shown.
@@ -119,10 +101,10 @@ struct SettingsMenuItems: View {
         // the "off" case unnamed, and what off actually means here — the filter
         // going back to nothing at the next launch — is worth saying out loud
         // rather than leaving to be inferred from an empty checkbox.
-        MenuCaption("Filter Selections")
-        persistenceChoice("Remember across sessions", remembering: true)
-        persistenceChoice("Reset on quit", remembering: false)
-        Divider()
+        Section("Filter Selections") {
+            persistenceChoice("Remember across sessions", remembering: true)
+            persistenceChoice("Reset on quit", remembering: false)
+        }
 
         // The comparison method, which was once a segmented control sitting on
         // the bar. Byte-for-Byte is the expensive half of that choice by a wide
@@ -131,17 +113,18 @@ struct SettingsMenuItems: View {
         // tried for no particular reason. In here it is still one click away
         // for anyone who wants it, without being offered to everyone who does
         // not.
-        MenuCaption("Compare Using")
-        ForEach(ComparisonMode.allCases) { mode in
-            Toggle(isOn: Binding(
-                get: { session.mode == mode },
-                // Off is not a state: some method is always in use, so only the
-                // on direction does anything, and the two items behave as one
-                // either/or pair.
-                set: { if $0 { session.mode = mode } })) {
-                Text(mode.title)
+        Section("Compare Using") {
+            ForEach(ComparisonMode.allCases) { mode in
+                Toggle(isOn: Binding(
+                    get: { session.mode == mode },
+                    // Off is not a state: some method is always in use, so only
+                    // the on direction does anything, and the two items behave
+                    // as one either/or pair.
+                    set: { if $0 { session.mode = mode } })) {
+                    Text(mode.title)
+                }
+                .help(mode.help)
             }
-            .help(mode.help)
         }
     }
 
