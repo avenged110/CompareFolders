@@ -86,7 +86,9 @@ struct ComparisonResults: Sendable {
         diagnostics.contains { $0.code == EPERM || $0.code == EACCES }
     }
 
+    func root(on side: FolderSide) -> String { side == .left ? leftRoot : rightRoot }
+
     func absolutePath(of row: ComparisonRow, on side: FolderSide) -> String? {
-        row.path(on: side).map { (side == .left ? leftRoot : rightRoot) + "/" + $0 }
+        row.path(on: side).map { root(on: side) + "/" + $0 }
     }
 }

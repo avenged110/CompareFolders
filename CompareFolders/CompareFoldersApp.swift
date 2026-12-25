@@ -120,7 +120,7 @@ private struct ViewCommands: View {
     private func reveal(_ side: FolderSide) {
         guard let session else { return }
         RevealInFinder.reveal(
-            session.selectedRows, on: side, in: session.results,
+            session.selectedRows, on: side, under: session.results.root(on: side),
             from: NSApp.keyWindow)
     }
 }
@@ -165,11 +165,11 @@ private struct FileCommands: View {
     var body: some View {
         Button("Select Left Folder…") { session?.chooseFolder(.left) }
             .keyboardShortcut("l", modifiers: .command)
-            .disabled(session == nil)
+            .disabled(session?.isChoosingFolder != false)
 
         Button("Select Right Folder…") { session?.chooseFolder(.right) }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(session == nil)
+            .disabled(session?.isChoosingFolder != false)
 
         // ⌘↩ rather than ⌘C, which is also Copy and shadowed it everywhere in
         // the app, including the name filter field. The Compare button no

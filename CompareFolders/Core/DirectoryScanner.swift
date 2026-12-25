@@ -112,8 +112,11 @@ enum DirectoryScanner {
                 atPath: parentPath, parent: parentIndex, bulk: bulk,
                 diagnostics: &diagnostics)
 
-            // An item that vanished in the meantime is no hole: it is gone.
-            let isIncomplete = diagnostics[known...].contains { $0.code != ENOENT }
+            // A problem with the folder itself, rather than with something in
+            // it, means that the list falls short. Whatever the reason: a drive
+            // that was unplugged gives "no such file", just as a folder does
+            // that was deleted, and everything on it would seem to be missing.
+            let isIncomplete = diagnostics[known...].contains { $0.path == parentPath }
 
             // Both sides of a comparison must be ordered identically for the
             // merge walk to line them up correctly. Sorting here, rather than
@@ -197,7 +200,7 @@ enum DirectoryScanner {
             let start = Int32(childIndices.count)
             nodes[Int(parentIndex)].childrenStart = start
             nodes[Int(parentIndex)].childrenCount = Int32(entries.count)
-            nodes[Int(parentIndex)].isIncomplete = isIncomplete
+            if isIncomplete { nodes[Int(parentIndex)].gap = .contents }
 
             for entry in entries {
                 let index = Int32(nodes.count)
@@ -274,6 +277,17 @@ enum DirectoryScanner {
             atPath: path, parent: parent, diagnostics: &diagnostics)
     }
 
+    /// The error an open folder answers with, or `nil` if it is well.
+    ///
+    /// Asked at the end of every listing, since the end is not always the end:
+    /// when a server goes away in the middle of one, the system hands over the
+    /// names it has by then and says that there are no more. Only the next
+    /// question about the folder brings the error out.
+    static func failure(of descriptor: Int32) -> Int32? {
+        var info = stat()
+        return unsafe fstat(descriptor, &info) == 0 ? nil : errno
+    }
+
     /// The `readdir` plus `lstat` walk: one call for each name, one more for
     /// each item's attributes, and a third for each file's resource fork.
     private static func enumerateDirectory(
@@ -298,10 +312,11 @@ enum DirectoryScanner {
             // finding.
             errno = 0
             guard let entry = unsafe readdir(handle) else {
-                if errno != 0 {
+                let code = errno != 0 ? errno : failure(of: unsafe dirfd(handle))
+                if let code {
                     diagnostics.append(Diagnostic(
                         path: path, summary: "Could not finish reading folder",
-                        code: errno))
+                        code: code))
                 }
                 break
             }
@@ -320,6 +335,7 @@ enum DirectoryScanner {
             case .failed(let code):
                 diagnostics.append(Diagnostic(
                     path: childPath, summary: "Could not read item", code: code))
+                entries.append(.unreadable(name: name, parent: parent))
                 continue
             }
             entries.append(ScanNode(

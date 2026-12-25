@@ -117,7 +117,13 @@ final class BulkDirectoryReader {
                     code: errno))
                 return entries
             }
-            if count == 0 { break }  // End of the directory.
+            if count == 0 {  // End of the directory, supposedly.
+                if let code = DirectoryScanner.failure(of: directory.rawValue) {
+                    diagnostics.append(Diagnostic(
+                        path: path, summary: "Could not finish reading folder", code: code))
+                }
+                break
+            }
             hasReadBatch = true
 
             unsafe buffer.withUnsafeBytes { bytes in
@@ -186,10 +192,15 @@ final class BulkDirectoryReader {
         var failure: UInt32 = 0
         if has(ATTR_CMN_ERROR) { failure = take(UInt32.self) }
 
-        // The name is the one attribute that cannot be missing and cannot be
-        // recovered from anywhere else; without it there is nothing to report
-        // and nothing to look up.
-        guard has(ATTR_CMN_NAME) else { return }
+        // The name is the one attribute that cannot be recovered from anywhere
+        // else. Without it there is nothing to look up, only a folder with
+        // something in it that nobody can name.
+        guard has(ATTR_CMN_NAME) else {
+            diagnostics.append(Diagnostic(
+                path: path, summary: "Could not read everything in folder",
+                code: Int32(bitPattern: failure)))
+            return
+        }
         // An `attrreference_t`: where the name's bytes sit, counted from the
         // reference itself, and how many there are including the terminator.
         let nameFieldOffset = offset
@@ -286,6 +297,7 @@ final class BulkDirectoryReader {
         case .failed(let code):
             diagnostics.append(Diagnostic(
                 path: childPath, summary: "Could not read item", code: code))
+            entries.append(.unreadable(name: name, parent: parent))
         }
     }
 }

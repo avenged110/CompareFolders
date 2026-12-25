@@ -33,17 +33,19 @@ enum StorageMedium: Sendable {
     /// I/O registry. Both are already in memory, so this costs no disk access
     /// and takes microseconds.
     static func atPath(_ path: String) -> StorageMedium {
-        guard let device = bsdName(atPath: path) else { return .network }
-        return medium(ofDevice: device)
+        var info = statfs()
+        guard unsafe path.withCString({ unsafe statfs($0, &info) }) == 0 else { return .unknown }
+        if let device = bsdName(of: &info) { return medium(ofDevice: device) }
+        // Without a device it is a network share, unless the volume says that it
+        // is a local one: some file systems that run outside the kernel do.
+        return info.f_flags & UInt32(MNT_LOCAL) == 0 ? .network : .unknown
     }
 
-    /// The `disk3s1` part of the device a path's volume is mounted from.
+    /// The `disk3s1` part of the device a volume is mounted from.
     ///
-    /// A network mount has no such device — `f_mntfromname` is something like
-    /// `//user@host/Share` — which is exactly the case `network` is for.
-    private static func bsdName(atPath path: String) -> String? {
-        var info = statfs()
-        guard unsafe path.withCString({ unsafe statfs($0, &info) }) == 0 else { return nil }
+    /// A network mount has no such device: its `f_mntfromname` is something like
+    /// `//user@host/Share`.
+    private static func bsdName(of info: inout statfs) -> String? {
         // The name is a fixed-size C array: read up to its terminator, and
         // never past the end of the array should the terminator be missing.
         let source = unsafe withUnsafeBytes(of: &info.f_mntfromname) { raw in

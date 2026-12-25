@@ -326,10 +326,17 @@ struct ResultsOutlineView: NSViewRepresentable {
             // can also be aimed at a row by right-clicking it without
             // selecting it first. The plural follows the rows this menu will
             // actually act on, which is not always the selection.
+            //
+            // Everything a command needs is taken here and now: a comparison
+            // can replace the list, or clear it, while the menu is open.
+            let window = unsafe outlineView?.window
             for side in [FolderSide.left, .right] {
+                let root = session.results.root(on: side)
                 menu.addItem(ActionMenuItem(
                     RevealInFinder.menuTitle(side, count: rows.count)
-                ) { [weak self] in self?.reveal(rows, on: side) })
+                ) { [weak window] in
+                    RevealInFinder.reveal(rows, on: side, under: root, from: window)
+                })
             }
             menu.addItem(.separator())
             menu.addItem(ActionMenuItem(CopyPaths.menuTitle(count: rows.count)) {
@@ -375,15 +382,9 @@ struct ResultsOutlineView: NSViewRepresentable {
             let side: FolderSide = clickedRight
                 ? (row.exists(on: .right) ? .right : .left)
                 : (row.exists(on: .left) ? .left : .right)
-            reveal(targetRows, on: side)
-        }
-
-        private func reveal(_ rows: [ComparisonRow], on side: FolderSide) {
             RevealInFinder.reveal(
-                rows,
-                on: side,
-                in: session.results,
-                from: unsafe outlineView?.window)
+                targetRows, on: side, under: session.results.root(on: side),
+                from: unsafe outlineView.window)
         }
     }
 }

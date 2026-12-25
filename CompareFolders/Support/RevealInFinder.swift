@@ -73,6 +73,7 @@ enum RevealInFinder {
 
     /// Reveals `rows` on one side, confirming first if that is a lot of windows.
     ///
+    /// - Parameter root: The folder that was compared on that side.
     /// - Parameter window: The window to hang the confirmation sheet on. A
     ///   sheet rather than a free-floating dialog, so the question stays
     ///   attached to the comparison it is about — several tabs can each have
@@ -80,16 +81,16 @@ enum RevealInFinder {
     static func reveal(
         _ rows: [ComparisonRow],
         on side: FolderSide,
-        in results: ComparisonResults,
+        under root: String,
         from window: NSWindow?
     ) {
         let urls = rows.compactMap { row -> URL? in
-            guard let path = results.absolutePath(of: row, on: side) else { return nil }
+            guard let path = row.path(on: side) else { return nil }
             // Said rather than left to be found out: without the hint, making
             // each URL asks the file system whether it is a folder, on the
             // main thread, for every row of the selection.
             let isFolder = row.attributes(on: side)?.kind.isDirectory == true
-            return URL(filePath: path, directoryHint: isFolder ? .isDirectory : .notDirectory)
+            return URL(filePath: root + "/" + path, directoryHint: isFolder ? .isDirectory : .notDirectory)
         }
         guard !urls.isEmpty else { return }
 

@@ -814,6 +814,7 @@ for side in ["lockL", "lockR"] {
 write("lockL/extra", "x")
 write("lockL/open/extra", "x")
 write("lockR/shut/right-only", "x")
+write("lockR/other", "x")
 setPermissions("lockL/shut", 0)
 setPermissions("lockL/secret", 0)
 setPermissions("lockR/secret", 0)
@@ -822,7 +823,8 @@ expect(locked.row("shut")?.flags.contains(.unreadable) == true,
        "a folder that could not be read must say so")
 expect(!locked.paths.contains { $0.hasPrefix("shut/") },
        "nothing may be called missing from a folder that could not be read, got \(locked.paths)")
-expect(locked.row("extra")?.flags == .removed && locked.row("open/extra")?.flags == .removed,
+expect(locked.row("extra")?.flags == .removed && locked.row("open/extra")?.flags == .removed
+        && locked.row("other")?.flags == .added,
        "real one-sided items elsewhere must still be reported")
 expect(locked.row("secret")?.flags == .unreadable,
        "a file that could not be read must be neither identical nor different, got "
@@ -833,14 +835,50 @@ setPermissions("lockL", 0)
 let lockedRoot = await run(contents: false, left: "lockL", right: "lockR")
 expect(lockedRoot.rows.isEmpty && lockedRoot.hasAccessFailures,
        "an unreadable chosen folder must yield a failure and no findings, got \(lockedRoot.paths)")
-// Names that can be listed but not looked up are just as unknown.
+// Names that can be listed but not looked up are still names: such an item is
+// there, and one that is not among them is not.
 setPermissions("lockL", 0o400)
-let unlisted = await run(contents: false, left: "lockL", right: "lockR")
-expect(unlisted.rows.isEmpty && unlisted.hasAccessFailures,
-       "items that could not be looked up must not be reported missing, got \(unlisted.paths)")
+let unlisted = await run(contents: true, left: "lockL", right: "lockR")
+expect(unlisted.paths.sorted() == ["extra", "open", "other", "secret", "shut"],
+       "items that could not be looked up must still be listed, got \(unlisted.paths)")
+expect(["open", "secret", "shut"].allSatisfy { unlisted.row($0)?.flags == .unreadable },
+       "items that could not be looked up must be unreadable, and nothing more")
+expect(unlisted.row("open")?.kind == .directory && unlisted.row("open")?.leftAttributes == nil,
+       "their kind must come from the side that could be read, and no attributes be made up")
+expect(unlisted.row("other")?.flags == .added && unlisted.row("extra")?.flags == .removed,
+       "real one-sided items beside them must still be reported")
+expect(unlisted.hasAccessFailures, "and the comparison must say it was refused access")
 for path in ["lockL", "lockL/shut", "lockL/secret", "lockR/secret"] {
     setPermissions(path, 0o700)
 }
+
+// A listing cut short, as when a drive is unplugged part way through.
+var cutShort = flatTree(["a", "c", "left-only"])
+cutShort.nodes[0].gap = .contents
+let afterCut = FolderComparator.compare(
+    left: cutShort, right: flatTree(["a", "b", "c", "d"]),
+    options: [], cancellation: CancellationFlag()).rows
+expect(afterCut.map(\.displayPath) == ["a", "c", "left-only"],
+       "what a listing did not get to must not be called missing, got \(afterCut.map(\.displayPath))")
+expect(afterCut.last?.flags == .removed,
+       "what the other, complete listing lacks is still missing from it")
+
+// Two reads that stop short in the same place prove nothing about the rest.
+var claimed = attributes(created: 1)
+claimed.dataSize = 5
+let whole = ContentComparison.compare(
+    left: base + "/lockL/open/c", right: base + "/lockR/open/c",
+    attributes: claimed, otherAttributes: claimed,
+    leftMedium: .solidState, rightMedium: .solidState, cancellation: CancellationFlag())
+expect(whole.flags.isEmpty && whole.diagnostics.isEmpty && whole.bytesCompared == 5,
+       "two equal files read to their end must be identical")
+claimed.dataSize = 9
+let short = ContentComparison.compare(
+    left: base + "/lockL/open/c", right: base + "/lockR/open/c",
+    attributes: claimed, otherAttributes: claimed,
+    leftMedium: .solidState, rightMedium: .solidState, cancellation: CancellationFlag())
+expect(short.flags == .unreadable && short.diagnostics.count == 1,
+       "files that end before their recorded size must not be called identical, got \(short.flags)")
 
 // MARK: - A root that is not a folder
 

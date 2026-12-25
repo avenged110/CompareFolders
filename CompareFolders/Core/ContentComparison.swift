@@ -72,7 +72,7 @@ enum ContentComparison {
             flags.insert(.dataContent)
         } else if attributes.dataSize > 0 {
             let outcome = sameBytes(
-                left, right, &diagnostics, leftMedium, rightMedium,
+                left, right, attributes.dataSize, &diagnostics, leftMedium, rightMedium,
                 cancellation, onBytesCompared)
             bytesCompared += outcome.bytesCompared
             flags.formUnion(finding(outcome.same, .dataContent))
@@ -83,7 +83,7 @@ enum ContentComparison {
         } else if attributes.resourceSize > 0 {
             let outcome = sameBytes(
                 left + resourceForkSuffix, right + resourceForkSuffix,
-                &diagnostics, leftMedium, rightMedium, cancellation, onBytesCompared)
+                attributes.resourceSize, &diagnostics, leftMedium, rightMedium, cancellation, onBytesCompared)
             bytesCompared += outcome.bytesCompared
             flags.formUnion(finding(outcome.same, .resourceContent))
         }
@@ -135,13 +135,16 @@ enum ContentComparison {
     /// Whether both files hold exactly the same bytes, and how many were read
     /// to find out.
     ///
+    /// - Parameter size: How long both are known to be.
+    ///
     /// Any failure to read either side gives `nil` — an unreadable file is
     /// reported as just that rather than quietly assumed to match, and the
     /// reason is recorded as a diagnostic. A canceled comparison gives the
     /// same, and no diagnostic: whatever it reports is thrown away by the
     /// caller, which never delivers the results of a canceled run.
     private static func sameBytes(
-        _ left: String, _ right: String, _ diagnostics: inout [Diagnostic],
+        _ left: String, _ right: String, _ size: UInt64,
+        _ diagnostics: inout [Diagnostic],
         _ leftMedium: StorageMedium, _ rightMedium: StorageMedium,
         _ cancellation: CancellationFlag,
         _ onBytesCompared: @Sendable (UInt64) -> Void
@@ -170,6 +173,16 @@ enum ContentComparison {
 
         let partner = PartnerRead(descriptor: rightFile, buffer: rightBuffer)
         var compared: UInt64 = 0
+
+        /// Both sides ended at the same place, with nothing different up to it.
+        /// That makes them the same, unless it is short of the size they are
+        /// known to have: then neither was read to its end.
+        func end() -> (same: Bool?, bytesCompared: UInt64) {
+            guard compared < size else { return (true, compared) }
+            diagnostics.append(Diagnostic(
+                path: left, summary: "Could not read all of file", code: 0))
+            return (nil, compared)
+        }
 
         while true {
             // A single pair of multi-gigabyte files would otherwise be read to
@@ -201,7 +214,7 @@ enum ContentComparison {
                 return (nil, compared)
             }
             if leftCount != rightCount { return (false, compared) }
-            if leftCount == 0 { return (true, compared) }  // Both hit the end together.
+            if leftCount == 0 { return end() }  // Both hit the end together.
             if !leftBuffer.hasSamePrefix(as: rightBuffer, length: leftCount) {
                 return (false, compared)
             }
@@ -213,7 +226,7 @@ enum ContentComparison {
             // partly filled block was the last one on both sides. Most files
             // are smaller than one block, and going round again for each would
             // double the reads just to be told so.
-            if leftCount < leftBuffer.byteCount { return (true, compared) }
+            if leftCount < leftBuffer.byteCount { return end() }
         }
     }
 

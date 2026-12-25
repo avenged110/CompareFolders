@@ -58,9 +58,11 @@ final class ComparisonSession {
         }
     }
 
-    /// True while a folder dialog is on screen, so a second cannot be opened
-    /// on top of the first.
-    private var isChoosingFolder = false
+    /// This tab's folder dialogs, of which only one can be open. The tab's own
+    /// rather than the app's shared ones: a dialog left open in one tab must not
+    /// keep another from asking for its folders.
+    private let panels = FilePanels()
+    var isChoosingFolder: Bool { panels.isShowing }
 
     /// Which findings to show. Purely a view over `results`; never re-runs anything.
     var filter = ComparisonFilter() {
@@ -151,6 +153,15 @@ final class ComparisonSession {
     }
 
     private var task: Task<Void, Never>?
+    /// Tells the system that the user is waiting for a comparison, whether or
+    /// not they are looking: a byte-for-byte pass can take an hour, and without
+    /// this the app may be slowed down once its window is covered, or the Mac
+    /// go to sleep in the middle.
+    ///
+    /// Held for as long as `isRunning` is true, and no longer. The task can
+    /// outlast that by a good while, if it is stopped while waiting for a disk
+    /// that has stopped answering.
+    @ObservationIgnored private var activity: (any NSObjectProtocol)?
     /// Identifies the current run, so a progress report from a comparison that
     /// has since been canceled or superseded cannot write over the new one's.
     ///
@@ -169,21 +180,13 @@ final class ComparisonSession {
     /// Used by the wells and by the File menu alike, so both routes present
     /// exactly the same dialog.
     func chooseFolder(_ side: FolderSide) {
-        guard !isChoosingFolder else { return }
-        isChoosingFolder = true
-        Task { @MainActor in
-            defer { isChoosingFolder = false }
-            let configuration = OpenPanelConfiguration(
-                canChooseFiles: false,
-                canChooseDirectories: true,
-                message: side == .left
-                    ? "Select a folder for the left column."
-                    : "Select a folder for the right column.",
-                prompt: "Select Folder")
-            guard case .urls(let urls) = await OpenPanelPresenter.present(
-                configuration: configuration),
-                  let url = urls.first else { return }
-            if side == .left { leftURL = url } else { rightURL = url }
+        panels.open(.folder(
+            message: side == .left
+                ? "Select a folder for the left column."
+                : "Select a folder for the right column.",
+            prompt: "Select Folder")
+        ) { [weak self] urls in
+            if side == .left { self?.leftURL = urls[0] } else { self?.rightURL = urls[0] }
         }
     }
 
@@ -211,6 +214,8 @@ final class ComparisonSession {
         let right = rightFolder.path
 
         isRunning = true
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated, reason: "Comparing folders")
         progress = .scanning(items: 0)
         runID &+= 1
         let run = runID
@@ -225,13 +230,6 @@ final class ComparisonSession {
         // `self` is a main-actor-isolated class, so it is `Sendable`; the
         // strong capture lasts only as long as the comparison does.
         task = Task { @MainActor in
-            // The user is waiting for this, whether or not they are looking: a
-            // byte-for-byte pass can take an hour, and without this the system
-            // may slow the app down once its window is covered, or go to sleep
-            // in the middle.
-            let activity = ProcessInfo.processInfo.beginActivity(
-                options: .userInitiated, reason: "Comparing folders")
-            defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
                 let outcome = try await ComparisonEngine.run(
                     leftRoot: left, rightRoot: right, options: options
@@ -337,7 +335,6 @@ final class ComparisonSession {
     private func invalidate() {
         endRun()
         clearOutputs()
-        returnFreedMemory()
     }
 
     /// Ends the current run, if there is one, and retires it: a canceled task's
@@ -348,6 +345,8 @@ final class ComparisonSession {
         task = nil
         runID &+= 1
         isRunning = false
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
         isShowingProgress = false
         progress = nil
     }
@@ -366,6 +365,7 @@ final class ComparisonSession {
         summary = ComparisonSummary()
         selectedRowIDs = []
         revision &+= 1
+        returnFreedMemory()
     }
 
     /// Hands memory that has been freed back to the system.

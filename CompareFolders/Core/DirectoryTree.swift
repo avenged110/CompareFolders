@@ -21,9 +21,31 @@ struct ScanNode: Sendable {
     /// Start of this node's slice of `DirectoryTree.childIndices`.
     var childrenStart: Int32
     var childrenCount: Int32
-    /// A folder whose contents could not all be read, so that something not
-    /// among its children may exist all the same.
-    var isIncomplete = false
+    /// What could not be found out about this object, if anything.
+    var gap = Gap.none
+
+    enum Gap: UInt8, Sendable {
+        case none
+        /// A folder that could not be listed, or not to the end: something not
+        /// among its children may exist all the same.
+        case contents
+        /// Anything but the name. The item is there, and that is all that is
+        /// known of it; `attributes` are made up.
+        case attributes
+    }
+
+    /// An object that could be listed, but not looked up.
+    static func unreadable(name: String, parent: Int32) -> ScanNode {
+        ScanNode(
+            name: name,
+            attributes: FileAttributes(
+                creationDate: Timestamp(seconds: 0), modificationDate: Timestamp(seconds: 0),
+                dataSize: 0, resourceSize: 0, userID: 0, groupID: 0, permissions: 0, kind: .file),
+            parent: parent, childrenStart: 0, childrenCount: 0, gap: .attributes)
+    }
+
+    /// The attributes, unless they are made up.
+    var knownAttributes: FileAttributes? { gap == .attributes ? nil : attributes }
 
     var kind: FileKind { attributes.kind }
 }

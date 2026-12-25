@@ -276,7 +276,11 @@ private struct StatusBar: View {
         }
 
         var detail = summary.differences.described
-        if detail.isEmpty { detail = ["no differences"] }
+        // With something unread, only as much as was found out.
+        if detail.isEmpty {
+            detail = [session.results.diagnostics.isEmpty
+                      ? "no differences" : "no differences in what could be read"]
+        }
         // What the filter is holding back belongs with the counts it
         // contradicts: without it the brackets describe a list the user is not
         // looking at.

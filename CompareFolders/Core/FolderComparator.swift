@@ -67,7 +67,7 @@ enum FolderComparator {
         /// is the finding, and listing its ten thousand descendants as ten
         /// thousand more findings would bury it.
         ///
-        /// Unless the other side's folder could not all be read: then the item
+        /// Unless the other side's folder could not be listed in full: the item
         /// may well be there, and calling it missing would be a guess. The
         /// folder's own row says that it could not be read.
         func emitOneSided(
@@ -83,8 +83,8 @@ enum FolderComparator {
                 kind: node.kind,
                 leftPath: isLeft ? path : nil,
                 rightPath: isLeft ? nil : path,
-                leftAttributes: isLeft ? node.attributes : nil,
-                rightAttributes: isLeft ? nil : node.attributes,
+                leftAttributes: isLeft ? node.knownAttributes : nil,
+                rightAttributes: isLeft ? nil : node.knownAttributes,
                 parent: parent)
         }
 
@@ -125,8 +125,8 @@ enum FolderComparator {
                 l: leftChildren.startIndex, r: rightChildren.startIndex,
                 leftPrefix: leftPrefix, rightPrefix: rightPrefix,
                 samePrefix: samePrefix,
-                isLeftIncomplete: left[leftIndex].isIncomplete,
-                isRightIncomplete: right[rightIndex].isIncomplete, parent: parent))
+                isLeftIncomplete: left[leftIndex].gap == .contents,
+                isRightIncomplete: right[rightIndex].gap == .contents, parent: parent))
         }
 
         /// Advances the innermost level by one item, or pops it when it is done.
@@ -223,26 +223,40 @@ enum FolderComparator {
             let rightPath = samePath
                 ? leftPath : Self.path(level.rightPrefix, rightNode.name)
 
+            guard let leftAttributes = leftNode.knownAttributes,
+                  let rightAttributes = rightNode.knownAttributes else {
+                // Both are there, and there is nothing to compare one of them by.
+                _ = emit(
+                    name: leftNode.name,
+                    flags: .unreadable,
+                    kind: (leftNode.knownAttributes ?? rightNode.attributes).kind,
+                    leftPath: leftPath, rightPath: rightPath,
+                    leftAttributes: leftNode.knownAttributes,
+                    rightAttributes: rightNode.knownAttributes,
+                    parent: parent)
+                return
+            }
+
             guard leftNode.kind == rightNode.kind else {
                 // Same name, different sort of object entirely.
                 _ = emit(
                     name: leftNode.name,
                     flags: .replaced, kind: leftNode.kind,
                     leftPath: leftPath, rightPath: rightPath,
-                    leftAttributes: leftNode.attributes,
-                    rightAttributes: rightNode.attributes,
+                    leftAttributes: leftAttributes,
+                    rightAttributes: rightAttributes,
                     parent: parent)
                 return
             }
 
-            var flags = attributeFlags(leftNode.attributes, rightNode.attributes)
-            if leftNode.isIncomplete || rightNode.isIncomplete { flags.insert(.unreadable) }
+            var flags = attributeFlags(leftAttributes, rightAttributes)
+            if leftNode.gap != .none || rightNode.gap != .none { flags.insert(.unreadable) }
             let rowIndex = emit(
                 name: leftNode.name,
                 flags: flags, kind: leftNode.kind,
                 leftPath: leftPath, rightPath: rightPath,
-                leftAttributes: leftNode.attributes,
-                rightAttributes: rightNode.attributes,
+                leftAttributes: leftAttributes,
+                rightAttributes: rightAttributes,
                 parent: parent)
 
             if leftNode.kind.isDirectory {
