@@ -799,6 +799,49 @@ expect(fifos.paths == ["plain.txt"],
 expect(fifos.diagnostics.isEmpty,
        "an ignored FIFO must raise no diagnostic, got \(fifos.diagnostics)")
 
+// MARK: - Folders and files that cannot be read
+
+// What is in a folder nobody could look into is not known. Taking it for empty
+// reported everything in its counterpart as missing.
+section("Unreadable folders and files")
+for side in ["lockL", "lockR"] {
+    mkdir("\(side)/shut"); mkdir("\(side)/open")
+    for name in ["shut/a", "shut/b", "open/c", "secret"] {
+        write("\(side)/\(name)", "12345")
+        setModified("\(side)/\(name)", epoch)
+    }
+}
+write("lockL/extra", "x")
+write("lockL/open/extra", "x")
+write("lockR/shut/right-only", "x")
+setPermissions("lockL/shut", 0)
+setPermissions("lockL/secret", 0)
+setPermissions("lockR/secret", 0)
+let locked = await run(contents: true, left: "lockL", right: "lockR")
+expect(locked.row("shut")?.flags.contains(.unreadable) == true,
+       "a folder that could not be read must say so")
+expect(!locked.paths.contains { $0.hasPrefix("shut/") },
+       "nothing may be called missing from a folder that could not be read, got \(locked.paths)")
+expect(locked.row("extra")?.flags == .removed && locked.row("open/extra")?.flags == .removed,
+       "real one-sided items elsewhere must still be reported")
+expect(locked.row("secret")?.flags == .unreadable,
+       "a file that could not be read must be neither identical nor different, got "
+       + "\(String(describing: locked.row("secret")?.flags))")
+expect(ComparisonSummary(rows: locked.rows).differences.unreadable == 2,
+       "both must be counted as unreadable")
+setPermissions("lockL", 0)
+let lockedRoot = await run(contents: false, left: "lockL", right: "lockR")
+expect(lockedRoot.rows.isEmpty && lockedRoot.hasAccessFailures,
+       "an unreadable chosen folder must yield a failure and no findings, got \(lockedRoot.paths)")
+// Names that can be listed but not looked up are just as unknown.
+setPermissions("lockL", 0o400)
+let unlisted = await run(contents: false, left: "lockL", right: "lockR")
+expect(unlisted.rows.isEmpty && unlisted.hasAccessFailures,
+       "items that could not be looked up must not be reported missing, got \(unlisted.paths)")
+for path in ["lockL", "lockL/shut", "lockL/secret", "lockR/secret"] {
+    setPermissions(path, 0o700)
+}
+
 // MARK: - A root that is not a folder
 
 section("Root that is not a folder")

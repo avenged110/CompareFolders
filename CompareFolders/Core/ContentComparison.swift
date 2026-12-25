@@ -29,8 +29,9 @@ enum ContentComparison {
     /// Compares the payload of two items that are known to be the same kind.
     ///
     /// - Parameters:
-    ///   - medium: The slower of the two devices involved, which decides how
-    ///     the reads are issued.
+    ///   - leftMedium: The device the left file is on, and `rightMedium` the
+    ///     right one's. Each decides how its own side is read: what suits a
+    ///     local disk is just what slows a network share down.
     ///   - onBytesCompared: Raised as the reads proceed, with the number of
     ///     bytes just settled. Called from whichever thread is doing the
     ///     reading, so it must be safe to call from several at once. It exists
@@ -45,7 +46,8 @@ enum ContentComparison {
         right: String,
         attributes: FileAttributes,
         otherAttributes: FileAttributes,
-        medium: StorageMedium,
+        leftMedium: StorageMedium,
+        rightMedium: StorageMedium,
         cancellation: CancellationFlag,
         onBytesCompared: @Sendable (UInt64) -> Void = { _ in }
     ) -> (flags: ComparisonFlags, diagnostics: [Diagnostic], bytesCompared: UInt64) {
@@ -55,9 +57,11 @@ enum ContentComparison {
 
         if attributes.kind.isSymbolicLink {
             // A symlink's "content" is the path it points at.
-            if attributes.dataSize != otherAttributes.dataSize
-                || !sameTarget(left, right, &diagnostics) {
+            if attributes.dataSize != otherAttributes.dataSize {
                 flags.insert(.dataContent)
+            } else {
+                flags.formUnion(finding(
+                    sameTarget(left, right, &diagnostics), .dataContent))
             }
             return (flags, diagnostics, 0)
         }
@@ -68,9 +72,10 @@ enum ContentComparison {
             flags.insert(.dataContent)
         } else if attributes.dataSize > 0 {
             let outcome = sameBytes(
-                left, right, &diagnostics, medium, cancellation, onBytesCompared)
+                left, right, &diagnostics, leftMedium, rightMedium,
+                cancellation, onBytesCompared)
             bytesCompared += outcome.bytesCompared
-            if !outcome.same { flags.insert(.dataContent) }
+            flags.formUnion(finding(outcome.same, .dataContent))
         }
 
         if attributes.resourceSize != otherAttributes.resourceSize {
@@ -78,22 +83,30 @@ enum ContentComparison {
         } else if attributes.resourceSize > 0 {
             let outcome = sameBytes(
                 left + resourceForkSuffix, right + resourceForkSuffix,
-                &diagnostics, medium, cancellation, onBytesCompared)
+                &diagnostics, leftMedium, rightMedium, cancellation, onBytesCompared)
             bytesCompared += outcome.bytesCompared
-            if !outcome.same { flags.insert(.resourceContent) }
+            flags.formUnion(finding(outcome.same, .resourceContent))
         }
 
         return (flags, diagnostics, bytesCompared)
     }
 
+    /// What one comparison comes to: nothing if the two are the same, `flag` if
+    /// they differ, and `.unreadable` if that could not be found out.
+    private static func finding(_ same: Bool?, _ flag: ComparisonFlags) -> ComparisonFlags {
+        guard let same else { return .unreadable }
+        return same ? [] : flag
+    }
+
     // MARK: - Symbolic links
 
-    /// `true` when both symlinks resolve to the same literal target path.
+    /// Whether both symlinks resolve to the same literal target path, or `nil`
+    /// if either could not be read.
     private static func sameTarget(
         _ left: String, _ right: String, _ diagnostics: inout [Diagnostic]
-    ) -> Bool {
+    ) -> Bool? {
         guard let leftTarget = readLink(left, &diagnostics),
-              let rightTarget = readLink(right, &diagnostics) else { return false }
+              let rightTarget = readLink(right, &diagnostics) else { return nil }
         return leftTarget == rightTarget
     }
 
@@ -122,23 +135,23 @@ enum ContentComparison {
     /// Whether both files hold exactly the same bytes, and how many were read
     /// to find out.
     ///
-    /// Any failure to read either side reports "not the same" — an unreadable
-    /// file is reported as a difference rather than quietly assumed to match,
-    /// and the reason is recorded as a diagnostic. A canceled comparison
-    /// reports the same, and no diagnostic: whatever it reports is thrown away
-    /// by the caller, which never delivers the results of a canceled run.
+    /// Any failure to read either side gives `nil` — an unreadable file is
+    /// reported as just that rather than quietly assumed to match, and the
+    /// reason is recorded as a diagnostic. A canceled comparison gives the
+    /// same, and no diagnostic: whatever it reports is thrown away by the
+    /// caller, which never delivers the results of a canceled run.
     private static func sameBytes(
         _ left: String, _ right: String, _ diagnostics: inout [Diagnostic],
-        _ medium: StorageMedium,
+        _ leftMedium: StorageMedium, _ rightMedium: StorageMedium,
         _ cancellation: CancellationFlag,
         _ onBytesCompared: @Sendable (UInt64) -> Void
-    ) -> (same: Bool, bytesCompared: UInt64) {
-        guard let leftFile = openForReading(left, medium, &diagnostics) else {
-            return (false, 0)
+    ) -> (same: Bool?, bytesCompared: UInt64) {
+        guard let leftFile = openForReading(left, leftMedium, &diagnostics) else {
+            return (nil, 0)
         }
         defer { close(leftFile) }
-        guard let rightFile = openForReading(right, medium, &diagnostics) else {
-            return (false, 0)
+        guard let rightFile = openForReading(right, rightMedium, &diagnostics) else {
+            return (nil, 0)
         }
         defer { close(rightFile) }
 
@@ -162,7 +175,7 @@ enum ContentComparison {
             // A single pair of multi-gigabyte files would otherwise be read to
             // the end no matter what: this is the only place a long comparison
             // can notice that it has been stopped.
-            if cancellation.isCanceled { return (false, compared) }
+            if cancellation.isCanceled { return (nil, compared) }
 
             // Both sides at once. Read one after the other, every block costs
             // the sum of the two devices' latencies instead of the greater of
@@ -185,7 +198,7 @@ enum ContentComparison {
                     path: leftCount < 0 ? left : right,
                     summary: "Could not read file",
                     code: leftCount < 0 ? leftError : partner.errorCode))
-                return (false, compared)
+                return (nil, compared)
             }
             if leftCount != rightCount { return (false, compared) }
             if leftCount == 0 { return (true, compared) }  // Both hit the end together.

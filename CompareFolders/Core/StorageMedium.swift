@@ -21,8 +21,10 @@ import IOKit.storage
 enum StorageMedium: Sendable {
     case solidState
     case rotational
-    /// No local device to ask about — a network share, almost always — or a
-    /// device that declines to describe itself.
+    /// No local device at all: a network share.
+    case network
+    /// A local device that does not say what it is. Disk images are such, and
+    /// so are many USB enclosures, whichever kind of disk is in them.
     case unknown
 
     /// Identifies the device holding `path`.
@@ -31,14 +33,14 @@ enum StorageMedium: Sendable {
     /// I/O registry. Both are already in memory, so this costs no disk access
     /// and takes microseconds.
     static func atPath(_ path: String) -> StorageMedium {
-        guard let device = bsdName(atPath: path) else { return .unknown }
+        guard let device = bsdName(atPath: path) else { return .network }
         return medium(ofDevice: device)
     }
 
     /// The `disk3s1` part of the device a path's volume is mounted from.
     ///
     /// A network mount has no such device — `f_mntfromname` is something like
-    /// `//user@host/Share` — which is exactly the case `unknown` is for.
+    /// `//user@host/Share` — which is exactly the case `network` is for.
     private static func bsdName(atPath path: String) -> String? {
         var info = statfs()
         guard unsafe path.withCString({ unsafe statfs($0, &info) }) == 0 else { return nil }
@@ -85,13 +87,11 @@ enum StorageMedium: Sendable {
 
     /// How many folders to read at once while scanning.
     ///
-    /// Note which way round the unknown case falls. A device that cannot be
-    /// identified is, in practice, a network share — and a share is bound by
-    /// round-trip latency rather than by seeking, so it benefits from several
-    /// requests in flight more than anything else does. An external spinning
-    /// disk is *not* an unknown: it has a device node and says so plainly.
-    /// Narrowing on doubt would therefore slow down the one case that gains
-    /// the most, to protect a case that is never actually in doubt.
+    /// A share is bound by round-trip latency rather than by seeking, so it
+    /// benefits from several requests in flight more than anything else does.
+    /// So would any flash behind a device that does not say what it is, and
+    /// listing folders is little enough work that a disk there is not made to
+    /// suffer much for the doubt.
     ///
     /// Six is where the measurements stop improving — reading Xcode's
     /// `Platforms` folder takes 281 ms one directory at a time, 92 ms at six,
@@ -99,7 +99,7 @@ enum StorageMedium: Sendable {
     var scanWidth: Int {
         switch self {
         case .rotational: 1
-        case .solidState, .unknown: min(ProcessInfo.processInfo.activeProcessorCount, 6)
+        case .solidState, .network, .unknown: min(ProcessInfo.processInfo.activeProcessorCount, 6)
         }
     }
 
@@ -116,7 +116,12 @@ enum StorageMedium: Sendable {
     /// every pair reads from both sides at once, so even this is four streams
     /// under one head.
     ///
-    /// A network share is the opposite case and no longer shares the flash
+    /// A local device that does not say what it is gets four. Measured on a
+    /// disk image, whose files are on flash, that is as fast as sixteen (7.4 s
+    /// against 7.2 s over 49,484 items), so little is lost if it is flash, and
+    /// a good deal saved if it is a spinning disk in a USB enclosure.
+    ///
+    /// A network share is the opposite case and does not share the flash
     /// number. Its cost is a round trip per request, not bandwidth under a
     /// head, so the only way to reach the link's capacity is to keep many
     /// requests outstanding at once; at eight it spends most of its time
@@ -133,7 +138,8 @@ enum StorageMedium: Sendable {
         switch self {
         case .rotational: 2
         case .solidState: min(max(ProcessInfo.processInfo.activeProcessorCount, 2), 8)
-        case .unknown: 16
+        case .unknown: 4
+        case .network: 16
         }
     }
 
@@ -147,12 +153,13 @@ enum StorageMedium: Sendable {
     /// expensive thing this phase did. `F_NOCACHE` makes an SMB or NFS client
     /// issue every read as an uncached, synchronous round trip to the server
     /// and stops it reading ahead — which turns a streaming transfer into
-    /// stop-and-wait at one buffer per round trip. Since `unknown` *is* the
-    /// network case, it keeps the cache.
+    /// stop-and-wait at one buffer per round trip. So a share keeps the cache —
+    /// and so does a device that does not say what it is, which on a disk image
+    /// was measured to be a little faster too.
     var bypassesCache: Bool {
         switch self {
         case .rotational, .solidState: true
-        case .unknown: false
+        case .network, .unknown: false
         }
     }
 
@@ -162,10 +169,12 @@ enum StorageMedium: Sendable {
     /// checking a backup on a spinning disk against a folder on the internal
     /// flash is an ordinary thing to do — and both sides are worked at the
     /// same time. A width that suits the flash would thrash the disk, so the
-    /// slower device sets the pace for both.
+    /// slower device sets the pace for both. Only the pace: how each file is
+    /// read is a matter of the device it is on.
     static func moreCautious(_ first: StorageMedium, _ second: StorageMedium) -> StorageMedium {
-        if first == .rotational || second == .rotational { return .rotational }
-        if first == .unknown || second == .unknown { return .unknown }
-        return .solidState
+        for medium in [rotational, unknown, network] where first == medium || second == medium {
+            return medium
+        }
+        return solidState
     }
 }

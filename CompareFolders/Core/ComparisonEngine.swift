@@ -84,13 +84,14 @@ enum ComparisonEngine {
                 cancellation: cancellation, progress: progress)
 
             if !pending.isEmpty {
-                // Each pair reads one file from either side at once, so the
-                // slower of the two devices is what the width has to suit.
+                let roots = (left: results.leftRoot, right: results.rightRoot)
                 try await compareContents(
                     pending, in: &results,
-                    medium: StorageMedium.moreCautious(
-                        StorageMedium.atPath(results.leftRoot),
-                        StorageMedium.atPath(results.rightRoot)),
+                    // Off the shared threads, as asking a share that has gone
+                    // away about itself can take a while.
+                    media: await blocking {
+                        (StorageMedium.atPath(roots.left), StorageMedium.atPath(roots.right))
+                    },
                     cancellation: cancellation, progress: progress)
             }
 
@@ -189,7 +190,7 @@ enum ComparisonEngine {
     private static func compareContents(
         _ pending: [Int32],
         in results: inout ComparisonResults,
-        medium: StorageMedium,
+        media: (left: StorageMedium, right: StorageMedium),
         cancellation: CancellationFlag,
         progress: @escaping @Sendable (ComparisonProgress) -> Void
     ) async throws {
@@ -206,7 +207,9 @@ enum ComparisonEngine {
 
         let total = jobs.count
         let totalBytes = jobs.reduce(UInt64(0)) { $0 + $1.bytes }
-        let width = medium.contentWidth
+        // Each pair reads one file from either side at once, so the slower of
+        // the two devices is what the width has to suit.
+        let width = StorageMedium.moreCautious(media.left, media.right).contentWidth
         let done = Counter()
         let bytes = ByteCounter()
         let ration = ReportRation(milliseconds: 100)
@@ -239,7 +242,7 @@ enum ComparisonEngine {
                             left: left, right: right,
                             attributes: leftAttributes,
                             otherAttributes: rightAttributes,
-                            medium: medium,
+                            leftMedium: media.left, rightMedium: media.right,
                             cancellation: cancellation,
                             onBytesCompared: { amount in
                                 bytes.add(amount)

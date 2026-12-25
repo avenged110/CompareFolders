@@ -107,9 +107,13 @@ enum DirectoryScanner {
         var diagnostics: [Diagnostic] = []
 
         while let (parentIndex, parentPath) = state.nextDirectory(cancellation) {
+            let known = diagnostics.count
             var entries = listDirectory(
                 atPath: parentPath, parent: parentIndex, bulk: bulk,
                 diagnostics: &diagnostics)
+
+            // An item that vanished in the meantime is no hole: it is gone.
+            let isIncomplete = diagnostics[known...].contains { $0.code != ENOENT }
 
             // Both sides of a comparison must be ordered identically for the
             // merge walk to line them up correctly. Sorting here, rather than
@@ -120,7 +124,7 @@ enum DirectoryScanner {
             entries.sort { FilenameOrder.sortingCompare($0.name, $1.name) == .orderedAscending }
 
             if let items = state.attach(
-                entries, to: parentIndex, at: parentPath,
+                entries, to: parentIndex, at: parentPath, isIncomplete: isIncomplete,
                 diagnostics: &diagnostics) {
                 progress(items)
             }
@@ -184,6 +188,7 @@ enum DirectoryScanner {
             _ entries: [ScanNode],
             to parentIndex: Int32,
             at parentPath: String,
+            isIncomplete: Bool,
             diagnostics found: inout [Diagnostic]
         ) -> Int? {
             lock.lock()
@@ -192,6 +197,7 @@ enum DirectoryScanner {
             let start = Int32(childIndices.count)
             nodes[Int(parentIndex)].childrenStart = start
             nodes[Int(parentIndex)].childrenCount = Int32(entries.count)
+            nodes[Int(parentIndex)].isIncomplete = isIncomplete
 
             for entry in entries {
                 let index = Int32(nodes.count)

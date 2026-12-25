@@ -101,8 +101,9 @@ struct ControlBar: View {
     private var compareButton: some View {
         let title = session.hasResults ? "Compare Again" : "Compare"
         // Held down for the duration of the run: the comparison it starts is
-        // already under way, and there is nothing to press it for.
-        let isEnabled = session.canCompare && !session.isRunning
+        // already under way, and there is nothing to press it for. Not before
+        // the run shows, though, or a quick one would only make it blink.
+        let isEnabled = session.canCompare && !session.isShowingProgress
 
         // No shortcut on either branch. ⌘↩ belongs to the File menu's Compare
         // Folders item, which is what makes it work everywhere in the window —

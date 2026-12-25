@@ -44,6 +44,11 @@ struct ComparisonFlags: OptionSet, Sendable, Hashable {
     static let dataContent          = ComparisonFlags(rawValue: 1 << 7)
     /// Only ever set when `.fileContent` was requested.
     static let resourceContent      = ComparisonFlags(rawValue: 1 << 8)
+    /// Something about the pair could not be read, so whether it matches is not
+    /// known. A finding of its own rather than a difference: saying the
+    /// contents differ would claim what nobody has seen, and saying nothing
+    /// would pass for a match.
+    static let unreadable           = ComparisonFlags(rawValue: 1 << 9)
 
     // Structural differences.
     /// Present on the left, absent on the right.

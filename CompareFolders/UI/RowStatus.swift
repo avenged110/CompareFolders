@@ -19,7 +19,8 @@ enum RowStatus: Sendable {
     case identical
     /// Missing from one side, or present on both as different kinds of object.
     case unmatched
-    /// Present on both sides, but something about it differs.
+    /// Present on both sides, but something about it differs or could not be
+    /// read.
     case modified
 
     init(_ row: ComparisonRow) {
@@ -122,8 +123,11 @@ extension ComparisonRow {
         if flags.contains(.userID) { parts.append("owner") }
         if flags.contains(.groupID) { parts.append("group") }
 
-        guard !parts.isEmpty else { return "Identical" }
-        return "Differs in " + parts.joined(separator: ", ")
+        let differs = parts.isEmpty ? nil : "Differs in " + parts.joined(separator: ", ")
+        if flags.contains(.unreadable) {
+            return ["Could not be read in full", differs].compactMap(\.self).joined(separator: ". ")
+        }
+        return differs ?? "Identical"
     }
 }
 

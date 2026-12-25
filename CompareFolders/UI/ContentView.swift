@@ -55,7 +55,7 @@ struct ContentView: View {
                 } else {
                     ResultsOutlineView(session: session)
                 }
-            } else if session.isRunning {
+            } else if session.isShowingProgress {
                 Placeholder(
                     emblem: .progress,
                     title: "Comparing…",
@@ -247,7 +247,7 @@ private struct StatusBar: View {
     }
 
     private var text: String {
-        if session.isRunning { return "Comparing…" }
+        if session.isShowingProgress { return "Comparing…" }
         if session.failure != nil { return "Comparison failed" }
         guard session.hasResults else {
             switch (session.leftURL != nil, session.rightURL != nil) {
@@ -332,7 +332,7 @@ private struct DiagnosticsBar: View {
                          ? "Access was denied — this comparison is incomplete"
                          : (diagnostics.count == 1
                             ? "1 item could not be read"
-                            : "\(diagnostics.count) items could not be read"))
+                            : "\(diagnostics.count.formatted()) items could not be read"))
                         .fontWeight(deniedAccess ? .semibold : .regular)
                         .foregroundStyle(deniedAccess ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
                     Spacer()

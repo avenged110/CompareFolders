@@ -197,10 +197,12 @@ struct ResultsOutlineView: NSViewRepresentable {
             displayedRevision = session.revision
             // The rows these refer to are about to be replaced.
             outlineView.forgetDeferredState()
+            let place = Place(in: outlineView)
             outlineView.reloadData()
             // Folders start open, so a fresh comparison reads exactly as it did
             // before collapsing existed; the user closes what they don't want.
             outlineView.expandItem(nil, expandChildren: true)
+            place?.restore(in: outlineView, among: session.visibleRoots)
             // Reloading empties the selection, but whether that is reported as
             // a selection change is AppKit's business rather than something to
             // rely on. Pushing it explicitly means the status line and the
@@ -208,6 +210,49 @@ struct ResultsOutlineView: NSViewRepresentable {
             // are no longer in the list — commands that would then act on
             // whatever now sits at those positions.
             pushSelection()
+        }
+
+        /// Where in the list the user was: the row at the top of the window.
+        ///
+        /// Comparing again builds every row anew, and for a moment none of the
+        /// new folders is open — short enough a list for AppKit to pull it back
+        /// toward its top. Found again by path, since that is all the old rows
+        /// and the new have in common. After a change of filter the rows are
+        /// the same ones, and there is nothing to do.
+        @MainActor
+        private struct Place {
+            let node: RowNode
+            /// How much of the row is above the edge of the window.
+            let offset: CGFloat
+
+            /// `nil` for a list at its top, which is where it stays by itself.
+            init?(in outlineView: NSOutlineView) {
+                let visible = outlineView.visibleRect
+                let row = outlineView.rows(in: visible).location
+                guard visible.minY > 0,
+                      let node = outlineView.item(atRow: row) as? RowNode else { return nil }
+                self.node = node
+                offset = visible.minY - outlineView.rect(ofRow: row).minY
+            }
+
+            func restore(in outlineView: NSOutlineView, among roots: [RowNode]) {
+                guard outlineView.row(forItem: node) < 0 else { return }
+                let path = node.row.displayPath
+                var level = roots
+                while let next = level.first(where: {
+                    let candidate = $0.row.displayPath
+                    return path == candidate || path.hasPrefix(candidate + "/")
+                }) {
+                    if next.row.displayPath == path {
+                        let row = outlineView.row(forItem: next)
+                        guard row >= 0 else { return }
+                        outlineView.scroll(NSPoint(
+                            x: 0, y: outlineView.rect(ofRow: row).minY + offset))
+                        return
+                    }
+                    level = next.visibleChildren
+                }
+            }
         }
 
         // MARK: Data

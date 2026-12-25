@@ -21,6 +21,7 @@ It exits non-zero if any check fails.
 - Byte-exact mode catching an equal-size, equal-timestamp edit, and a single
   differing byte 900 KB into a file (which also exercises the multi-buffer read loop)
 - Symbolic link targets
+- Unreadable folders and files, which must not make anything look missing or different
 - Empty files, hidden files, deeply nested files
 - Case-insensitive and Unicode-normalization-insensitive name matching
 - Accented, kana and Turkish names pairing up whatever order each side lists them in

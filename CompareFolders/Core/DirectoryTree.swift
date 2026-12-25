@@ -21,6 +21,9 @@ struct ScanNode: Sendable {
     /// Start of this node's slice of `DirectoryTree.childIndices`.
     var childrenStart: Int32
     var childrenCount: Int32
+    /// A folder whose contents could not all be read, so that something not
+    /// among its children may exist all the same.
+    var isIncomplete = false
 
     var kind: FileKind { attributes.kind }
 }

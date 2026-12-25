@@ -130,6 +130,15 @@ final class ComparisonSession {
     private(set) var summary = ComparisonSummary()
     private(set) var progress: ComparisonProgress?
     private(set) var isRunning = false
+    /// True once a running comparison has gone on long enough to say so.
+    ///
+    /// Most comparisons under Heuristics are over in a few hundredths of a
+    /// second. Until this is set, everything stays on screen as it was, and
+    /// what a quick one found simply takes its place: clearing the window and
+    /// putting up a spinner for that long shows as a flash, and loses the
+    /// user's place in the list.
+    private(set) var isShowingProgress = false
+    private static let progressDelay = Duration.milliseconds(250)
     /// Set when the comparison could not be performed at all.
     private(set) var failure: String?
     /// True once a comparison has finished and its results are current.
@@ -193,32 +202,36 @@ final class ComparisonSession {
 
     // MARK: - Running
 
-    /// Starts (or restarts) the comparison.
+    /// Starts the comparison, unless one is already under way.
     func compare() {
-        guard let leftFolder, let rightFolder else { return }
-        task?.cancel()
+        guard !isRunning, let leftFolder, let rightFolder else { return }
 
         let options: ComparisonOptions = mode.engineOptions
         let left = leftFolder.path
         let right = rightFolder.path
 
         isRunning = true
-        failure = nil
-        hasResults = false
         progress = .scanning(items: 0)
-        allRoots = []
-        visibleRoots = []
-        visibleCount = 0
-        results = .empty
-        summary = ComparisonSummary()
-        selectedRowIDs = []
-        revision &+= 1
         runID &+= 1
         let run = runID
+
+        Task {
+            try? await Task.sleep(for: Self.progressDelay)
+            guard isRunning, run == runID else { return }
+            clearOutputs()
+            isShowingProgress = true
+        }
 
         // `self` is a main-actor-isolated class, so it is `Sendable`; the
         // strong capture lasts only as long as the comparison does.
         task = Task { @MainActor in
+            // The user is waiting for this, whether or not they are looking: a
+            // byte-for-byte pass can take an hour, and without this the system
+            // may slow the app down once its window is covered, or go to sleep
+            // in the middle.
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated, reason: "Comparing folders")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
                 let outcome = try await ComparisonEngine.run(
                     leftRoot: left, rightRoot: right, options: options
@@ -277,14 +290,8 @@ final class ComparisonSession {
     /// A half-finished comparison is worse than none — it looks like an
     /// answer — so stopping discards what was gathered rather than showing it.
     func cancel() {
-        task?.cancel()
-        task = nil
-        // Retires the run before stopping it, so the canceled task's own
-        // ending — which arrives later, on its own schedule — is recognized as
-        // stale and cannot write over whatever the user has done in between.
-        runID &+= 1
-        isRunning = false
-        progress = nil
+        endRun()
+        clearOutputs()
     }
 
     /// Lets go of everything, for when the tab is closed: a comparison still
@@ -304,10 +311,11 @@ final class ComparisonSession {
     ///   going on underneath it.
     private func finish(with outcome: ComparisonResults, from run: Int) {
         guard run == runID else { return }
+        endRun()
+        failure = nil
         results = outcome
         allRoots = RowNode.buildTree(from: outcome.rows)
-        isRunning = false
-        progress = nil
+        selectedRowIDs = []
         hasResults = true
         applyFilter()
         returnFreedMemory()
@@ -315,29 +323,41 @@ final class ComparisonSession {
 
     private func stopped(from run: Int) {
         guard run == runID else { return }
-        isRunning = false
-        progress = nil
+        endRun()
     }
 
     private func fail(_ message: String, from run: Int) {
         guard run == runID else { return }
-        isRunning = false
-        progress = nil
+        endRun()
+        clearOutputs()
         failure = message
     }
 
     /// Discards results that no longer describe the current inputs.
     private func invalidate() {
+        endRun()
+        clearOutputs()
+        returnFreedMemory()
+    }
+
+    /// Ends the current run, if there is one, and retires it: a canceled task's
+    /// own ending arrives later, on its own schedule, and has to be recognized
+    /// as stale so that it cannot write over whatever has happened in between.
+    private func endRun() {
         task?.cancel()
         task = nil
         runID &+= 1
         isRunning = false
+        isShowingProgress = false
         progress = nil
+    }
+
+    /// Takes everything the last comparison left off the screen.
+    ///
+    /// Its failure too: that described inputs that have since been replaced, or
+    /// are being compared again, and left standing it would outlive them.
+    private func clearOutputs() {
         hasResults = false
-        // The failure described the inputs that have just been replaced. Left
-        // standing it outlives them: the window goes on reporting "Comparison
-        // failed" over a pair of folders that has never been compared, and the
-        // report only clears when the next comparison happens to be run.
         failure = nil
         results = .empty
         allRoots = []
@@ -346,7 +366,6 @@ final class ComparisonSession {
         summary = ComparisonSummary()
         selectedRowIDs = []
         revision &+= 1
-        returnFreedMemory()
     }
 
     /// Hands memory that has been freed back to the system.
@@ -425,6 +444,7 @@ struct ComparisonSummary: Equatable, Sendable {
             if flags.contains(.permissions) { differences.permissions += 1 }
             if flags.contains(.userID) { differences.owner += 1 }
             if flags.contains(.groupID) { differences.group += 1 }
+            if flags.contains(.unreadable) { differences.unreadable += 1 }
         }
     }
 }
@@ -448,6 +468,8 @@ struct DifferenceCounts: Equatable, Sendable {
     var permissions = 0
     var owner = 0
     var group = 0
+    /// Could not be read, in whole or in part, so not known to match.
+    var unreadable = 0
     /// Present on both sides, but as different kinds of object.
     var replaced = 0
     /// Present on the left only.
@@ -479,6 +501,7 @@ struct DifferenceCounts: Equatable, Sendable {
         add(replaced, "different kind")
         add(leftExclusive, "left exclusive")
         add(rightExclusive, "right exclusive")
+        add(unreadable, "unreadable")
         return parts
     }
 }

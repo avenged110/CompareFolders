@@ -66,10 +66,15 @@ enum FolderComparator {
         /// single row rather than being expanded: the fact that it is absent
         /// is the finding, and listing its ten thousand descendants as ten
         /// thousand more findings would bury it.
+        ///
+        /// Unless the other side's folder could not all be read: then the item
+        /// may well be there, and calling it missing would be a guess. The
+        /// folder's own row says that it could not be read.
         func emitOneSided(
             _ tree: DirectoryTree, _ index: Int32, prefix: String,
-            isLeft: Bool, parent: Int32
+            isLeft: Bool, isOtherIncomplete: Bool, parent: Int32
         ) {
+            guard !isOtherIncomplete else { return }
             let node = tree[index]
             let path = Self.path(prefix, node.name)
             _ = emit(
@@ -94,6 +99,8 @@ enum FolderComparator {
             let rightPrefix: String
             /// Whether the two prefixes are spelled alike to the byte.
             let samePrefix: Bool
+            let isLeftIncomplete: Bool
+            let isRightIncomplete: Bool
             let parent: Int32
         }
 
@@ -117,7 +124,9 @@ enum FolderComparator {
                 leftChildren: leftChildren, rightChildren: rightChildren,
                 l: leftChildren.startIndex, r: rightChildren.startIndex,
                 leftPrefix: leftPrefix, rightPrefix: rightPrefix,
-                samePrefix: samePrefix, parent: parent))
+                samePrefix: samePrefix,
+                isLeftIncomplete: left[leftIndex].isIncomplete,
+                isRightIncomplete: right[rightIndex].isIncomplete, parent: parent))
         }
 
         /// Advances the innermost level by one item, or pops it when it is done.
@@ -135,13 +144,15 @@ enum FolderComparator {
             if rightDone {
                 levels[top].l += 1
                 emitOneSided(left, level.leftChildren[l], prefix: level.leftPrefix,
-                             isLeft: true, parent: level.parent)
+                             isLeft: true, isOtherIncomplete: level.isRightIncomplete,
+                             parent: level.parent)
                 return
             }
             if leftDone {
                 levels[top].r += 1
                 emitOneSided(right, level.rightChildren[r], prefix: level.rightPrefix,
-                             isLeft: false, parent: level.parent)
+                             isLeft: false, isOtherIncomplete: level.isLeftIncomplete,
+                             parent: level.parent)
                 return
             }
 
@@ -171,11 +182,13 @@ enum FolderComparator {
             case .orderedAscending:
                 levels[top].l += 1
                 emitOneSided(left, leftChild, prefix: level.leftPrefix,
-                             isLeft: true, parent: level.parent)
+                             isLeft: true, isOtherIncomplete: level.isRightIncomplete,
+                             parent: level.parent)
             case .orderedDescending:
                 levels[top].r += 1
                 emitOneSided(right, rightChild, prefix: level.rightPrefix,
-                             isLeft: false, parent: level.parent)
+                             isLeft: false, isOtherIncomplete: level.isLeftIncomplete,
+                             parent: level.parent)
             }
         }
 
@@ -222,7 +235,8 @@ enum FolderComparator {
                 return
             }
 
-            let flags = attributeFlags(leftNode.attributes, rightNode.attributes)
+            var flags = attributeFlags(leftNode.attributes, rightNode.attributes)
+            if leftNode.isIncomplete || rightNode.isIncomplete { flags.insert(.unreadable) }
             let rowIndex = emit(
                 name: leftNode.name,
                 flags: flags, kind: leftNode.kind,
